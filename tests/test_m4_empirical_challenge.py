@@ -320,21 +320,31 @@ class TestErrorBannerActionableAdversarial:
         err_out = app._on_generate_click(
             "test.mp4", "https://api.openai.com", "key", "model", 30, 8, "Summary", "English"
         )
-        assert len(err_out) == 12
+        assert len(err_out) == 18
+        assert err_out[6] == {"text": "", "files": []}  # chat_input cleared
         assert err_out[7]["visible"] is True  # empty_state visible
         assert err_out[8]["visible"] is False  # results hidden
         assert err_out[9]["visible"] is True  # error_banner visible
         assert "Invalid or missing API key." in err_out[9]["value"]
         assert err_out[10]["visible"] is False  # starter_row hidden
+        assert err_out[12] == []  # meeting_versions_state empty
+        assert err_out[13] is None  # active_generation_id_state cleared
+        assert err_out[16]["visible"] is False  # notes_version_selector hidden
+        assert err_out[17]["visible"] is False  # qa_budget_status hidden
 
-        # Step 2: Reset clears error banner
+        # Step 2: Reset clears error banner and versioned chat state
         reset_out = app._on_reset()
-        assert len(reset_out) == 16
+        assert len(reset_out) == 22
+        assert reset_out[10] == {"text": "", "files": []}  # chat_input cleared
         assert reset_out[13]["visible"] is False
         assert reset_out[13]["value"] == ""
         assert reset_out[14]["visible"] is False  # starter_row hidden
+        assert reset_out[16] == []  # meeting_versions_state empty
+        assert reset_out[17] is None  # active_generation_id_state cleared
+        assert reset_out[20]["visible"] is False  # notes_version_selector hidden
+        assert reset_out[21]["visible"] is False  # qa_budget_status hidden
 
-        # Step 3: Success leaves error banner hidden
+        # Step 3: Success leaves error banner hidden and initializes versioned state
         mock_pipeline.run_pipeline_safe.return_value = (
             ["thumb.png"],
             "Meeting Notes content",
@@ -347,9 +357,14 @@ class TestErrorBannerActionableAdversarial:
         succ_out = app._on_generate_click(
             "test.mp4", "https://api.openai.com", "key", "model", 30, 8, "Summary", "English"
         )
-        assert len(succ_out) == 12
+        assert len(succ_out) == 18
+        assert succ_out[6] == {"text": "", "files": []}  # chat_input cleared
         assert succ_out[7]["visible"] is False  # empty_state hidden
         assert succ_out[8]["visible"] is True   # results visible
         assert succ_out[9]["visible"] is False  # error_banner hidden
         assert succ_out[9]["value"] == ""
         assert succ_out[10]["visible"] is True  # starter_row visible
+        assert len(succ_out[12]) == 1  # single Notes Version recorded
+        assert succ_out[13] == succ_out[4]["generation_id"]  # active_generation_id matches context
+        assert succ_out[16]["visible"] is True  # notes_version_selector visible
+        assert succ_out[17]["visible"] is True  # qa_budget_status visible

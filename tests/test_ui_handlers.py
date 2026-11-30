@@ -174,13 +174,21 @@ class TestEventGraphWiring:
         ]
 
     def test_existing_lifecycle_event_wiring_remains_unaffected(self):
-        """Ensure lifecycle event listeners (_on_clear_chat, _on_generate_start, _on_generate_click, _on_reset)
+        """Ensure lifecycle event listeners (_on_clear_chat, _on_generate_start, _on_generate_click, _on_reset, _on_version_select)
         have their exact expected component bindings.
         """
         app = MeetingNotesApp()
 
         clear_fn = _find_block_fn(app, "_on_clear_chat")
-        assert len(clear_fn.outputs) == 2
+        assert len(clear_fn.outputs) == 6
+        assert [c._id for c in clear_fn.outputs] == [
+            app.chatbot._id,
+            app.chat_input._id,
+            app.chat_histories_state._id,
+            app.qa_budget_statuses_state._id,
+            app.qa_budget_status._id,
+            app.starter_row._id,
+        ]
 
         start_fn = _find_block_fn(app, "_on_generate_start")
         assert len(start_fn.outputs) == 5
@@ -193,16 +201,38 @@ class TestEventGraphWiring:
         ]
 
         gen_fn = _find_block_fn(app, "_on_generate_click")
-        assert len(gen_fn.outputs) == 12
+        assert len(gen_fn.outputs) == 18
         assert app.error_banner._id in [c._id for c in gen_fn.outputs]
         assert app.starter_row._id in [c._id for c in gen_fn.outputs]
         assert app.stage_progress_html._id in [c._id for c in gen_fn.outputs]
+        assert app.notes_version_selector._id in [c._id for c in gen_fn.outputs]
+        assert app.qa_budget_status._id in [c._id for c in gen_fn.outputs]
 
         reset_fn = _find_block_fn(app, "_on_reset")
-        assert len(reset_fn.outputs) == 16
+        assert len(reset_fn.outputs) == 22
         assert app.error_banner._id in [c._id for c in reset_fn.outputs]
         assert app.starter_row._id in [c._id for c in reset_fn.outputs]
         assert app.stage_progress_html._id in [c._id for c in reset_fn.outputs]
+        assert app.notes_version_selector._id in [c._id for c in reset_fn.outputs]
+        assert app.qa_budget_status._id in [c._id for c in reset_fn.outputs]
+
+        version_fn = _find_block_fn(app, "_on_version_select")
+        assert (app.notes_version_selector._id, "input") in version_fn.targets
+        assert (app.notes_version_selector._id, "change") not in version_fn.targets
+        assert [c._id for c in version_fn.outputs] == [
+            app.active_generation_id_state._id,
+            app.meeting_context_state._id,
+            app.chatbot._id,
+            app.qa_budget_status._id,
+            app.starter_row._id,
+        ]
+        for notes_tab_id in (
+            app.notes_text._id,
+            app.html_notes._id,
+            app.screenshots_gallery._id,
+            app.download_btn._id,
+        ):
+            assert notes_tab_id not in [c._id for c in version_fn.outputs]
 
     def test_generate_finish_and_reset_controls_event_wiring(self):
         """Verify chained .then handlers for _on_generate_finish and _on_reset_controls."""
@@ -347,7 +377,7 @@ class TestResultsPaneEmptyAndPopulatedState:
             "Summary",
             "English",
         )
-        assert len(outputs) == 12
+        assert len(outputs) == 18
         empty_state_update = outputs[7]
         results_container_update = outputs[8]
         error_banner_update = outputs[9]
@@ -360,10 +390,10 @@ class TestResultsPaneEmptyAndPopulatedState:
         assert starter_row_update.get("visible") is True
 
     def test_reset_handler_visibility_transition(self):
-        """_on_reset returns 16 outputs, restoring empty state to visible, hiding results container, error banner, and starter row."""
+        """_on_reset returns 22 outputs, restoring empty state to visible, hiding results container, error banner, and starter row."""
         app = MeetingNotesApp()
         outputs = app._on_reset()
-        assert len(outputs) == 16
+        assert len(outputs) == 22
 
         download_val = outputs[5]
         empty_state_update = outputs[11]
@@ -536,7 +566,7 @@ class TestErrorBannerLifecycle:
             "Executive Summary",
             "English",
         )
-        assert len(outputs) == 12
+        assert len(outputs) == 18
         assert outputs[4] is None  # meeting_context
         assert outputs[7]["visible"] is True  # empty_state_container visible
         assert outputs[8]["visible"] is False  # results_container hidden
@@ -565,7 +595,7 @@ class TestErrorBannerLifecycle:
             "Summary",
             "English",
         )
-        assert len(outputs) == 12
+        assert len(outputs) == 18
         assert outputs[4] is None
         assert outputs[7]["visible"] is True
         assert outputs[8]["visible"] is False
@@ -598,7 +628,7 @@ class TestErrorBannerLifecycle:
             "Summary",
             "English",
         )
-        assert len(outputs) == 12
+        assert len(outputs) == 18
         banner_update = outputs[9]
         assert banner_update["visible"] is True
         assert "CustomConnectionLost" in banner_update["value"]
@@ -608,7 +638,7 @@ class TestErrorBannerLifecycle:
     def test_reset_handler_clears_error_banner(self):
         app = MeetingNotesApp()
         outputs = app._on_reset()
-        assert len(outputs) == 16
+        assert len(outputs) == 22
         error_banner_update = outputs[13]
         assert error_banner_update.get("visible") is False
         assert error_banner_update.get("value") == ""
@@ -639,7 +669,7 @@ class TestChatStarterChipsLifecycle:
         """MeetingNotesApp._on_starter_click returns a Gradio update setting value without auto-sending."""
         app = MeetingNotesApp()
         update = app._on_starter_click("What were the action items?")
-        assert update.get("value") == "What were the action items?"
+        assert update.get("value") == {"text": "What were the action items?", "files": []}
 
     def test_starter_buttons_event_wiring_outputs_only_to_chat_input(self):
         """Each starter chip button is wired to output ONLY to chat_input (inputs=[], outputs=[chat_input])."""
@@ -676,7 +706,7 @@ class TestChatStarterChipsLifecycle:
         outputs = app._on_generate_click(
             "test.mp4", "https://api.openai.com", "key", "model", 30, 8, "Summary", "English"
         )
-        assert len(outputs) == 12
+        assert len(outputs) == 18
         starter_row_update = outputs[10]
         assert starter_row_update.get("visible") is True
 
@@ -691,7 +721,7 @@ class TestChatStarterChipsLifecycle:
         outputs = app._on_generate_click(
             "test.mp4", "https://api.openai.com", "bad-key", "model", 30, 8, "Summary", "English"
         )
-        assert len(outputs) == 12
+        assert len(outputs) == 18
         starter_row_update = outputs[10]
         assert starter_row_update.get("visible") is False
 
@@ -699,7 +729,7 @@ class TestChatStarterChipsLifecycle:
         """On reset, _on_reset sets starter_row visible=False."""
         app = MeetingNotesApp()
         outputs = app._on_reset()
-        assert len(outputs) == 16
+        assert len(outputs) == 22
         starter_row_update = outputs[14]
         assert starter_row_update.get("visible") is False
 
@@ -783,7 +813,7 @@ class TestGenerateButtonLockAndScreenshotsTab:
         gen_out = app._on_generate_click(
             "rec.mp4", "https://api.openai.com/v1", "key", "model", 30, 8, "Executive Summary", "English"
         )
-        assert len(gen_out) == 12
+        assert len(gen_out) == 18
         assert gen_out[0] == ["s1.png"]
         assert gen_out[8].get("visible") is True
 
@@ -808,7 +838,7 @@ class TestGenerateButtonLockAndScreenshotsTab:
             None, "https://api.openai.com/v1", "key", "model", 30, 8, "Executive Summary", "English",
             transcript_file="tx.txt",
         )
-        assert len(tx_out) == 12
+        assert len(tx_out) == 18
         assert tx_out[0] == []
         assert tx_out[8].get("visible") is True
 
@@ -823,7 +853,7 @@ class TestGenerateButtonLockAndScreenshotsTab:
         err_out = app._on_generate_click(
             "rec.mp4", "https://api.openai.com/v1", "key", "model", 30, 8, "Executive Summary", "English"
         )
-        assert len(err_out) == 12
+        assert len(err_out) == 18
         assert err_out[0] == []
         assert err_out[9].get("visible") is True
 
@@ -1474,4 +1504,332 @@ class TestObsidianExportUIHandlers:
         fragment = "<p>Plain fragment</p>"
         assert MeetingNotesApp._wrap_html_preview(fragment) == '<article class="meeting-notes-article"><p>Plain fragment</p></article>'
         assert MeetingNotesApp._wrap_html_preview("") == ""
+
+
+class TestNotesVersionSelectorUI:
+    """Test suite for Ticket 03: Notes Version selector, budget status, and event wiring."""
+
+    def test_initial_version_selector_and_budget_status_hidden(self):
+        from meeting_notes.ui import CSS
+
+        app = MeetingNotesApp()
+        assert hasattr(app, "notes_version_selector")
+        assert app.notes_version_selector.label == "Meeting Notes version"
+        assert app.notes_version_selector.visible is False
+        assert app.notes_version_selector.interactive is True
+        assert "notes-version-selector" in (app.notes_version_selector.elem_classes or [])
+
+        assert hasattr(app, "qa_budget_status")
+        assert app.qa_budget_status.visible is False
+        assert "qa-budget-status" in (app.qa_budget_status.elem_classes or [])
+
+        assert app.meeting_versions_state.value == []
+        assert app.active_generation_id_state.value is None
+        assert app.chat_histories_state.value == {}
+        assert app.qa_budget_statuses_state.value == {}
+
+        assert ".notes-version-selector" in CSS
+        assert ".qa-budget-status" in CSS
+        assert "--block-background-fill" in CSS
+        assert "--input-border-color" in CSS
+
+    def test_on_version_select_restores_isolated_session_without_touching_notes_tab(self):
+        app = MeetingNotesApp()
+        v1 = {
+            "generation_id": "gen-1",
+            "version_number": 1,
+            "version_label": "v1 · Executive Summary · English · gpt-4o · 10:00:00",
+            "markdown_notes": "# V1",
+            "transcript_evidence": "tx",
+        }
+        v2 = {
+            "generation_id": "gen-2",
+            "version_number": 2,
+            "version_label": "v2 · Action-Oriented · Spanish · gpt-4o · 10:01:00",
+            "markdown_notes": "# V2",
+            "transcript_evidence": "tx",
+        }
+        histories = {
+            "gen-1": [{"role": "user", "content": "Q1"}, {"role": "assistant", "content": "A1"}],
+            "gen-2": [],
+        }
+        statuses = {
+            "gen-1": "**v1** — custom status",
+            "gen-2": "**v2** — ready",
+        }
+
+        active_id, ctx, chat, status_u, starter_u = app._on_version_select(
+            "gen-1", [v1, v2], histories, statuses
+        )
+        assert active_id == "gen-1"
+        assert ctx["generation_id"] == "gen-1"
+        assert len(chat) == 2
+        assert status_u.get("value") == "**v1** — custom status"
+        assert status_u.get("visible") is True
+        assert starter_u.get("visible") is False
+
+        # Switching to empty v2 reveals starter_row
+        active_id2, ctx2, chat2, status_u2, starter_u2 = app._on_version_select(
+            "gen-2", [v1, v2], histories, statuses
+        )
+        assert active_id2 == "gen-2"
+        assert ctx2["generation_id"] == "gen-2"
+        assert chat2 == []
+        assert status_u2.get("value") == "**v2** — ready"
+        assert status_u2.get("visible") is True
+        assert starter_u2.get("visible") is True
+
+    def test_failed_same_source_regeneration_preserves_prior_results_and_versions(self):
+        app = MeetingNotesApp()
+        mock_pipeline = MagicMock()
+        app.pipeline_service = mock_pipeline
+
+        # First generation succeeds
+        mock_pipeline.run_pipeline_safe.return_value = (
+            ["s1.png"],
+            "# V1 Notes",
+            "<p>V1 Notes</p>",
+            "v1.html",
+            {
+                "markdown_notes": "# V1 Notes",
+                "transcript_evidence": "tx",
+                "output_language": "English",
+                "notes_style": "Executive Summary",
+                "model": "gpt-4o",
+            },
+        )
+        mock_pipeline._is_valid_meeting_context.return_value = True
+
+        out1 = app._on_generate_click(
+            "same_meeting.mp4",
+            "https://api.openai.com/v1",
+            "key",
+            "gpt-4o",
+            30,
+            8,
+            "Executive Summary",
+            "English",
+        )
+        versions_1 = out1[12]
+        active_id_1 = out1[13]
+        histories_1 = out1[14]
+        statuses_1 = out1[15]
+        histories_1[active_id_1] = [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+        ]
+
+        # Same-source regeneration fails
+        mock_pipeline.run_pipeline_safe.side_effect = RuntimeError("401 Unauthorized")
+        out_fail = app._on_generate_click(
+            "same_meeting.mp4",
+            "https://api.openai.com/v1",
+            "bad-key",
+            "gpt-4o",
+            30,
+            8,
+            "Action-Oriented",
+            "Spanish",
+            meeting_versions=versions_1,
+            active_generation_id=active_id_1,
+            chat_histories=histories_1,
+            qa_budget_statuses=statuses_1,
+            prev_thumbnails=["s1.png"],
+            prev_notes_text="# V1 Notes",
+            prev_html_notes="<p>V1 Notes</p>",
+            prev_out_path="v1.html",
+        )
+        assert out_fail[0] == ["s1.png"]
+        assert out_fail[1] == "# V1 Notes"
+        assert out_fail[2] == '<article class="meeting-notes-article"><p>V1 Notes</p></article>'
+        assert out_fail[3] == "v1.html"
+        assert out_fail[4]["generation_id"] == active_id_1
+        assert out_fail[5] == histories_1[active_id_1]
+        assert out_fail[7].get("visible") is False  # empty_state_container hidden
+        assert out_fail[8].get("visible") is True   # results_container preserved
+        assert out_fail[9].get("visible") is True   # error_banner shown
+        assert "Invalid or missing API key." in out_fail[9].get("value", "")
+        assert out_fail[10].get("visible") is False # starter_row hidden since v1 has chat
+        assert out_fail[12] == versions_1
+        assert out_fail[13] == active_id_1
+        assert out_fail[16].get("visible") is True
+        assert out_fail[16].get("value") == active_id_1
+        assert out_fail[17].get("visible") is True
+
+        # Different-source failure clears prior versions and results
+        out_new_fail = app._on_generate_click(
+            "other_meeting.mp4",
+            "https://api.openai.com/v1",
+            "bad-key",
+            "gpt-4o",
+            30,
+            8,
+            "Executive Summary",
+            "English",
+            meeting_versions=versions_1,
+            active_generation_id=active_id_1,
+            chat_histories=histories_1,
+            qa_budget_statuses=statuses_1,
+            prev_thumbnails=["s1.png"],
+            prev_notes_text="# V1 Notes",
+            prev_html_notes="<p>V1 Notes</p>",
+            prev_out_path="v1.html",
+        )
+        assert out_new_fail[0] == []
+        assert out_new_fail[1] == ""
+        assert out_new_fail[4] is None
+        assert out_new_fail[5] == []
+        assert out_new_fail[7].get("visible") is True
+        assert out_new_fail[8].get("visible") is False
+        assert out_new_fail[9].get("visible") is True
+        assert out_new_fail[12] == []
+        assert out_new_fail[13] is None
+        assert out_new_fail[14] == {}
+        assert out_new_fail[15] == {}
+        assert out_new_fail[16].get("visible") is False
+        assert out_new_fail[17].get("visible") is False
+
+
+class TestMultimodalChatInputUI:
+    """Test suite for Ticket 04: gr.MultimodalTextbox wiring, CSS alignment, and handler parsing."""
+
+    def test_multimodal_textbox_wiring_and_css_alignment(self):
+        import gradio as gr
+        from meeting_notes.ui import CSS
+
+        app = MeetingNotesApp()
+        assert isinstance(app.chat_input, gr.MultimodalTextbox)
+        assert app.chat_input.file_types == ["image"]
+        assert app.chat_input.file_count == "multiple"
+        assert app.chat_input.submit_btn is False
+        assert app.chat_input.placeholder == "Ask a question about the meeting..."
+        assert ".chat-input-row {\n    align-items: flex-end !important;" in CSS
+
+    def test_chat_submit_parses_dict_str_and_multimodal_data_and_clears_input(
+        self, tmp_path
+    ):
+        from PIL import Image
+        from gradio.components.multimodal_textbox import MultimodalData
+        from meeting_notes.pipeline import PipelineService
+
+        fake_llm = FakeLLMService(reply="The circled metric is 99.9%.")
+        app = MeetingNotesApp(llm_service=fake_llm)
+
+        img_path = tmp_path / "annotated.png"
+        Image.new("RGB", (200, 150), (10, 80, 160)).save(img_path, format="PNG")
+
+        ctx = PipelineService.build_meeting_context(
+            info={"filename": "sync.mp4", "duration_str": "1:00", "resolution": "1280x720"},
+            markdown_notes="## Summary\nSLA 99.9%.",
+            transcript_evidence="[00:00:10] Alice: SLA is 99.9%.",
+            transcript_source_label="transcript",
+            frames=[],
+            output_language="English",
+            notes_style="Executive Summary",
+            generation_id="gen-mm-1",
+            version_number=1,
+        )
+
+        # 1. Dict payload with text + files
+        hist, cleared, histories, statuses, status_u, starter_u = app._on_chat_submit(
+            {"text": "What is circled?", "files": [{"path": str(img_path)}]},
+            [],
+            ctx,
+            "http://localhost:4000",
+            "test-key",
+            "gpt-4o",
+            meeting_versions=[ctx],
+            active_generation_id="gen-mm-1",
+            chat_histories={},
+            qa_budget_statuses={},
+        )
+        assert cleared == {"text": "", "files": []}
+        assert len(hist) == 2
+        assert hist[0] == {
+            "role": "user",
+            "content": [{"path": str(img_path)}, "What is circled?"],
+        }
+        assert hist[1] == {
+            "role": "assistant",
+            "content": "The circled metric is 99.9%.",
+        }
+        assert histories["gen-mm-1"] == hist
+        assert "gen-mm-1" in statuses
+        assert status_u.get("visible") is True
+        assert starter_u.get("visible") is False
+
+        # 2. Image-only MultimodalData payload
+        mm_payload = MultimodalData(text="", files=[{"path": str(img_path)}])
+        hist2, cleared2, histories2, _, _, _ = app._on_chat_submit(
+            mm_payload,
+            hist,
+            ctx,
+            "http://localhost:4000",
+            "test-key",
+            "gpt-4o",
+            meeting_versions=[ctx],
+            active_generation_id="gen-mm-1",
+            chat_histories=histories,
+            qa_budget_statuses=statuses,
+        )
+        assert cleared2 == {"text": "", "files": []}
+        assert len(hist2) == 4
+        assert hist2[2] == {"role": "user", "content": [{"path": str(img_path)}]}
+        assert histories2["gen-mm-1"] == hist2
+
+        # 3. Plain str payload backward compatibility
+        hist3, cleared3, _, _, _, _ = app._on_chat_submit(
+            "Plain text follow-up?",
+            hist2,
+            ctx,
+            "http://localhost:4000",
+            "test-key",
+            "gpt-4o",
+            meeting_versions=[ctx],
+            active_generation_id="gen-mm-1",
+            chat_histories=histories2,
+            qa_budget_statuses=statuses,
+        )
+        assert cleared3 == {"text": "", "files": []}
+        assert len(hist3) == 6
+        assert hist3[4] == {"role": "user", "content": "Plain text follow-up?"}
+
+    def test_clear_chat_generate_and_reset_clear_chat_input_with_multimodal_empty_dict(
+        self,
+    ):
+        app = MeetingNotesApp(llm_service=FakeLLMService())
+        mock_pipeline = MagicMock()
+        mock_pipeline.run_pipeline_safe.return_value = (
+            [],
+            "# Notes",
+            "<p>Notes</p>",
+            "out.html",
+            {"markdown_notes": "# Notes", "transcript_evidence": "tx"},
+        )
+        mock_pipeline._is_valid_meeting_context.return_value = True
+        app.pipeline_service = mock_pipeline
+
+        gen_out = app._on_generate_click(
+            None,
+            "http://localhost:4000",
+            "key",
+            "gpt-4o",
+            30,
+            8,
+            "Executive Summary",
+            "English",
+            transcript_file="tx.txt",
+        )
+        assert gen_out[6] == {"text": "", "files": []}
+
+        _, clear_chat_in, _, _, _, _ = app._on_clear_chat(
+            active_generation_id=gen_out[13],
+            meeting_versions=gen_out[12],
+            chat_histories=gen_out[14],
+            qa_budget_statuses=gen_out[15],
+        )
+        assert clear_chat_in == {"text": "", "files": []}
+
+        reset_out = app._on_reset()
+        assert reset_out[10] == {"text": "", "files": []}
 

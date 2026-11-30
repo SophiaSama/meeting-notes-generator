@@ -17,6 +17,7 @@ from meeting_notes.views import (
     begin_generation,
     complete_generation,
     fail_generation,
+    fail_regeneration_preserving_results,
     format_elapsed_time,
     render_provider_chip,
     reset_results_pane,
@@ -383,6 +384,47 @@ class TestResultsPaneStateMachine:
         assert pop_no_shots.screenshots_visible is False
 
         assert fail_generation("Error: 401 Unauthorized").screenshots_visible is False
+
+    def test_fail_regeneration_preserving_results_keeps_prior_notes_and_shows_banner(self):
+        prior_ctx = {"generation_id": "v1-id", "markdown_notes": "# Prior Notes"}
+        state_with_shots = fail_regeneration_preserving_results(
+            "Error: 401 Unauthorized",
+            previous_thumbnails=["shot1.png"],
+            previous_notes_text="# Prior Notes",
+            previous_html_notes="<p>Prior Notes</p>",
+            previous_out_path="prior.html",
+            previous_meeting_context=prior_ctx,
+            starter_visible=False,
+        )
+        assert state_with_shots.phase == "error"
+        assert state_with_shots.empty_visible is False
+        assert state_with_shots.results_visible is True
+        assert state_with_shots.error_visible is True
+        assert "Invalid or missing API key." in state_with_shots.error_html
+        assert state_with_shots.stage_visible is False
+        assert state_with_shots.stage_html == ""
+        assert state_with_shots.thumbnails == ["shot1.png"]
+        assert state_with_shots.screenshots_visible is True
+        assert state_with_shots.notes_text == "# Prior Notes"
+        assert state_with_shots.html_notes == "<p>Prior Notes</p>"
+        assert state_with_shots.out_path == "prior.html"
+        assert state_with_shots.meeting_context is prior_ctx
+        assert state_with_shots.starter_visible is False
+
+        state_no_shots = fail_regeneration_preserving_results(
+            "RuntimeError: upstream gateway timeout",
+            previous_thumbnails=[],
+            previous_notes_text="# Prior Notes",
+            previous_html_notes="<p>Prior Notes</p>",
+            previous_out_path=None,
+            previous_meeting_context=prior_ctx,
+            starter_visible=True,
+        )
+        assert state_no_shots.screenshots_visible is False
+        assert state_no_shots.results_visible is True
+        assert state_no_shots.error_visible is True
+        assert "upstream gateway timeout" in state_no_shots.error_html
+        assert state_no_shots.starter_visible is True
 
 
 def _extract_step_li(html_out: str, stage_name: str) -> str:

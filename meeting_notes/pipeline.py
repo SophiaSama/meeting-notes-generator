@@ -1,4 +1,7 @@
 import ast
+import base64
+import hashlib
+import io
 import json
 import logging
 import math
@@ -9,8 +12,10 @@ import tempfile
 import textwrap
 import time
 import unicodedata
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from html import escape
 from pathlib import Path
@@ -18,6 +23,7 @@ from typing import Any
 from urllib.parse import quote
 
 import gradio as gr
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .llm import (
     LLMOutputLimitError,
@@ -64,6 +70,30 @@ class PipelineRunResult(tuple):
     @property
     def context(self) -> MeetingContext | None:
         return self.meeting_context
+
+
+@dataclass(frozen=True)
+class QABudgetReport:
+    """Structured token-budget accounting and trimming outcome for one Meeting Chat turn."""
+
+    budget_limit_reached: bool = False
+    trimmed_sections: tuple[str, ...] = ()
+    is_condensed_digest: bool = False
+    estimated_input_tokens: int = 0
+    reserved_completion_tokens: int = 0
+    usable_window_tokens: int = 0
+    context_window_tokens: int = 0
+
+
+class QAReplyResult(tuple):
+    """2-tuple (reply, updated_history) that also carries .budget_report."""
+
+    budget_report: QABudgetReport | None
+
+    def __new__(cls, items, budget_report: QABudgetReport | None = None):
+        instance = super().__new__(cls, items)
+        instance.budget_report = budget_report
+        return instance
 
 
 class PipelineService:
@@ -120,6 +150,15 @@ class PipelineService:
         r"^error:\s+[a-z_][a-z0-9_]*(?:error|exception):",
         flags=re.IGNORECASE,
     )
+    DEFAULT_QA_MAX_NOTE_VERSIONS = 3
+    DEFAULT_QA_MAX_IMAGES_PER_TURN = 4
+    QA_IMAGE_MAX_SIDE_PX = 1568
+    QA_IMAGE_JPEG_QUALITY = 82
+    DEFAULT_QA_CONTEXT_WINDOW_TOKENS = 128_000
+    DEFAULT_QA_SAFETY_RATIO = 0.90
+    DEFAULT_QA_IMAGE_TOKENS_DEFAULT = 1_024
+    QA_MESSAGE_OVERHEAD_TOKENS = 6
+    QA_SYSTEM_OVERHEAD_TOKENS = 4
 
     @classmethod
     def _ocr_max_workers(cls) -> int:
@@ -557,6 +596,42 @@ class PipelineService:
         )
 
     @classmethod
+    def max_note_versions(cls) -> int:
+        """Maximum number of same-meeting Notes Versions retained in parallel."""
+        return cls._positive_int_env(
+            "LLM_QA_MAX_NOTE_VERSIONS", cls.DEFAULT_QA_MAX_NOTE_VERSIONS, 1
+        )
+
+    @classmethod
+    def _qa_context_window_tokens(cls) -> int:
+        return cls._positive_int_env(
+            "LLM_QA_CONTEXT_WINDOW_TOKENS", cls.DEFAULT_QA_CONTEXT_WINDOW_TOKENS, 512
+        )
+
+    @classmethod
+    def _qa_safety_ratio(cls) -> float:
+        raw_value = os.getenv("LLM_QA_SAFETY_RATIO", "").strip()
+        try:
+            value = float(raw_value) if raw_value else cls.DEFAULT_QA_SAFETY_RATIO
+        except ValueError:
+            value = cls.DEFAULT_QA_SAFETY_RATIO
+        if not math.isfinite(value):
+            value = cls.DEFAULT_QA_SAFETY_RATIO
+        return min(1.0, max(0.1, value))
+
+    @classmethod
+    def _qa_image_tokens_default(cls) -> int:
+        return cls._positive_int_env(
+            "LLM_QA_IMAGE_TOKENS_DEFAULT", cls.DEFAULT_QA_IMAGE_TOKENS_DEFAULT, 64
+        )
+
+    @classmethod
+    def _qa_max_images_per_turn(cls) -> int:
+        return cls._positive_int_env(
+            "LLM_QA_MAX_IMAGES_PER_TURN", cls.DEFAULT_QA_MAX_IMAGES_PER_TURN, 1
+        )
+
+    @classmethod
     def _length_retry_max_tokens(cls) -> int:
         return cls._positive_int_env(
             "LLM_NOTES_LENGTH_RETRY_MAX_TOKENS", cls.DEFAULT_LENGTH_RETRY_MAX_TOKENS, 128
@@ -637,12 +712,22 @@ class PipelineService:
             last_error: LLMOutputLimitError = first_error
 
         attempt = 1
+        qa_retry_ceiling: int | None = None
+        if stage == "meeting_qa":
+            qa_usable_window = max(
+                256, int(self._qa_context_window_tokens() * self._qa_safety_ratio())
+            )
+            qa_retry_ceiling = qa_usable_window // 2
+
         if retry_on_length and self._length_retry_enabled():
             retry_max_tokens = max(
                 max_tokens + 1,
                 math.ceil(max_tokens * self._length_retry_token_multiplier()),
             )
-            retry_max_tokens = min(retry_max_tokens, max(self._length_retry_max_tokens(), max_tokens))
+            retry_ceiling = max(self._length_retry_max_tokens(), max_tokens)
+            if qa_retry_ceiling is not None:
+                retry_ceiling = min(retry_ceiling, qa_retry_ceiling)
+            retry_max_tokens = min(retry_max_tokens, retry_ceiling)
             if retry_max_tokens > max_tokens:
                 attempt += 1
                 logger.warning(
@@ -669,6 +754,8 @@ class PipelineService:
             raise last_error
 
         fallback_max_tokens = min(max_tokens, self._fallback_max_tokens())
+        if qa_retry_ceiling is not None:
+            fallback_max_tokens = min(fallback_max_tokens, qa_retry_ceiling)
         logger.warning(
             "Primary model exhausted its output budget; falling back once: stage=%s "
             "primary_model=%s fallback_model=%s fallback_max_tokens=%d",
@@ -1324,6 +1411,11 @@ class PipelineService:
             "content type",
             "invalid image",
             "invalid chat format",
+            "expected a string",
+            "multimodal",
+            "text-only",
+            "image input not supported",
+            "unsupported content",
         )
         return any(hint in msg for hint in hints)
 
@@ -1526,6 +1618,134 @@ class PipelineService:
         return warnings
 
     @staticmethod
+    def _resolve_optional_file_path(
+        file_obj, *, keys: tuple[str, ...] = ("path", "name")
+    ) -> Path | None:
+        """Best-effort resolution of a str, Path, Gradio dict, or file-like object to a Path."""
+        if file_obj is None:
+            return None
+        if isinstance(file_obj, Path):
+            return file_obj
+        if isinstance(file_obj, str):
+            cleaned = file_obj.strip()
+            return Path(cleaned) if cleaned else None
+        if isinstance(file_obj, dict):
+            for key in keys:
+                value = file_obj.get(key)
+                if isinstance(value, Path):
+                    return value
+                if isinstance(value, str) and value.strip():
+                    return Path(value.strip())
+            return None
+        for attr in keys:
+            value = getattr(file_obj, attr, None)
+            if isinstance(value, Path):
+                return value
+            if isinstance(value, str) and value.strip():
+                return Path(value.strip())
+        return None
+
+    @staticmethod
+    def _sha256_file(path: Path | None) -> str:
+        """Return SHA-256 hex digest of a readable file, or '' if missing/unreadable."""
+        if path is None:
+            return ""
+        try:
+            if not path.is_file():
+                return ""
+            hasher = hashlib.sha256()
+            with path.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    hasher.update(chunk)
+            return hasher.hexdigest()
+        except OSError:
+            return ""
+
+    @classmethod
+    def compute_source_signature(
+        cls,
+        *,
+        video_file=None,
+        transcript_file=None,
+        transcript_text: str | None = None,
+    ) -> str:
+        """Return deterministic SHA-256 hex digest of the effective Recording or Transcript source."""
+        if video_file is not None and not (isinstance(video_file, str) and not video_file.strip()):
+            video_path = cls._resolve_optional_file_path(
+                video_file, keys=("path", "video", "name")
+            )
+            return cls._sha256_file(video_path)
+
+        if transcript_file is not None and not (
+            isinstance(transcript_file, str) and not transcript_file.strip()
+        ):
+            tx_path = cls._resolve_optional_file_path(
+                transcript_file, keys=("path", "name")
+            )
+            digest = cls._sha256_file(tx_path)
+            if digest:
+                return digest
+
+        if isinstance(transcript_text, str) and transcript_text:
+            return hashlib.sha256(transcript_text.encode("utf-8")).hexdigest()
+
+        return ""
+
+    _QA_SECTION_DISPLAY_LABELS = {
+        "chat_history": "earlier Meeting Chat turns",
+        "chat_images": "earlier Chat Attachments",
+        "markdown_notes": "Meeting Notes",
+        "frames_ocr": "Screenshot OCR text",
+        "frames_metadata": "Screenshot OCR text",
+        "transcript_evidence": "Transcript",
+        "transcript": "Transcript",
+    }
+
+    @classmethod
+    def format_qa_budget_status(
+        cls,
+        report: QABudgetReport | None,
+        *,
+        version_label: str = "",
+    ) -> str:
+        """Format canonical Meeting Chat budget and digest status for the UI header."""
+        prefix = f"**{version_label.strip()}** — " if (version_label or "").strip() else ""
+        if report is None:
+            return (
+                f"{prefix}Meeting Chat ready "
+                "(full Meeting Notes, Transcript, and Screenshot context available)."
+            )
+
+        token_detail = ""
+        if report.usable_window_tokens > 0:
+            token_detail = (
+                f"~{report.estimated_input_tokens:,} input + "
+                f"{report.reserved_completion_tokens:,} reserved / "
+                f"{report.usable_window_tokens:,} usable tokens"
+            )
+
+        if report.budget_limit_reached:
+            trimmed_labels = [
+                cls._QA_SECTION_DISPLAY_LABELS.get(section, section)
+                for section in report.trimmed_sections
+            ]
+            trimmed_text = ", ".join(trimmed_labels) if trimmed_labels else "lower-priority context"
+            details = f"trimmed: {trimmed_text}"
+            if token_detail:
+                details = f"{details}; {token_detail}"
+            digest_note = " Using condensed Transcript digest." if report.is_condensed_digest else ""
+            return f"{prefix}⚠️ Meeting Chat budget limit reached ({details}).{digest_note}"
+
+        if report.is_condensed_digest:
+            suffix = f" ({token_detail})" if token_detail else ""
+            return f"{prefix}Using condensed Transcript digest within Meeting Chat budget{suffix}."
+
+        if token_detail:
+            return f"{prefix}Meeting Chat within budget ({token_detail})."
+
+        return f"{prefix}Meeting Chat ready."
+
+    @staticmethod
     def build_meeting_context(
         *,
         info: dict,
@@ -1537,6 +1757,13 @@ class PipelineService:
         notes_style: str,
         raw_notes: str = "",
         screenshots_dir: str | Path | None = None,
+        model: str = "",
+        generation_id: str | None = None,
+        version_number: int = 1,
+        created_at: str | None = None,
+        version_label: str | None = None,
+        source_signature: str = "",
+        is_condensed_digest: bool | None = None,
     ) -> MeetingContext:
         """Build a lightweight, JSON-serializable MeetingContext without PIL or base64 blobs."""
         clean_info = {
@@ -1560,16 +1787,40 @@ class PipelineService:
             if screenshots_dir is not None and str(screenshots_dir).strip()
             else None
         )
+        clean_output_language = str(output_language or "English")
+        clean_notes_style = str(notes_style or "Executive Summary")
+        clean_source_label = str(transcript_source_label or "transcript")
+        clean_model = str(model or "").strip()
+        clean_generation_id = (generation_id or "").strip() or str(uuid.uuid4())
+        clean_version_number = max(1, int(version_number or 1))
+        clean_created_at = (created_at or "").strip() or datetime.now().strftime("%H:%M:%S")
+        clean_version_label = (version_label or "").strip() or (
+            f"v{clean_version_number} · {clean_notes_style} · {clean_output_language} · "
+            f"{clean_model or 'default'} · {clean_created_at}"
+        )
+        clean_source_signature = str(source_signature or "").strip()
+        inferred_digest = (
+            ("digest" in clean_source_label.lower())
+            if is_condensed_digest is None
+            else bool(is_condensed_digest)
+        )
         return MeetingContext(
             info=clean_info,
             markdown_notes=(markdown_notes or "").strip(),
             raw_notes=(raw_notes or "").strip(),
             screenshots_dir=clean_screenshots_dir,
             transcript_evidence=(transcript_evidence or "").strip(),
-            transcript_source_label=str(transcript_source_label or "transcript"),
+            transcript_source_label=clean_source_label,
             frames_metadata=frames_metadata,
-            output_language=str(output_language or "English"),
-            notes_style=str(notes_style or "Executive Summary"),
+            output_language=clean_output_language,
+            notes_style=clean_notes_style,
+            model=clean_model,
+            generation_id=clean_generation_id,
+            version_number=clean_version_number,
+            created_at=clean_created_at,
+            version_label=clean_version_label,
+            source_signature=clean_source_signature,
+            is_condensed_digest=inferred_digest,
         )
 
     def run_pipeline(
@@ -2001,6 +2252,10 @@ class PipelineService:
         )
 
         screenshots_dir = str(images_dir / stem) if frames else None
+        source_signature = self.compute_source_signature(
+            video_file=staged_video_path if staged_video_path is not None else video_file,
+            transcript_file=transcript_file,
+        )
         meeting_context = self.build_meeting_context(
             info=info,
             markdown_notes=markdown_body,
@@ -2011,6 +2266,8 @@ class PipelineService:
             notes_style=notes_style,
             raw_notes=raw_notes,
             screenshots_dir=screenshots_dir,
+            model=model,
+            source_signature=source_signature,
         )
 
         progress(1.0, desc="Done!")
@@ -2106,6 +2363,105 @@ class PipelineService:
         )
 
     @classmethod
+    def _resolve_qa_attachment_path(cls, item) -> Path | None:
+        """Resolve a Chat Attachment payload (str, Path, Gradio dict/FileMessage) to a Path."""
+        if item is None:
+            return None
+        if isinstance(item, dict):
+            nested_file = item.get("file")
+            if nested_file is not None:
+                resolved = cls._resolve_optional_file_path(nested_file, keys=("path", "name"))
+                if resolved is not None:
+                    return resolved
+            return cls._resolve_optional_file_path(item, keys=("path", "name"))
+        nested_file = getattr(item, "file", None)
+        if nested_file is not None:
+            resolved = cls._resolve_optional_file_path(nested_file, keys=("path", "name"))
+            if resolved is not None:
+                return resolved
+        return cls._resolve_optional_file_path(item, keys=("path", "name"))
+
+    @classmethod
+    def _is_qa_file_item(cls, item) -> bool:
+        """Return True when a content item represents a Gradio file/image attachment."""
+        if isinstance(item, dict):
+            item_type = str(item.get("type") or "").strip().lower()
+            if item_type == "file" or "file" in item or "path" in item:
+                return cls._resolve_qa_attachment_path(item) is not None
+            return False
+        if hasattr(item, "file") or hasattr(item, "path"):
+            return cls._resolve_qa_attachment_path(item) is not None
+        return False
+
+    @classmethod
+    def _load_and_encode_qa_image(cls, path_or_item) -> tuple[str, int]:
+        """Load, normalize, resize, JPEG-encode a Chat Attachment, and compute vision tile tokens."""
+        path = cls._resolve_qa_attachment_path(path_or_item)
+        if path is None or not path.is_file():
+            raise gr.Error(f"Chat Attachment file could not be found: {path or path_or_item}")
+
+        try:
+            with Image.open(path) as img:
+                transposed = ImageOps.exif_transpose(img)
+                if transposed.mode in ("RGBA", "LA") or (
+                    transposed.mode == "P" and "transparency" in transposed.info
+                ):
+                    rgba = transposed.convert("RGBA")
+                    background = Image.new("RGB", rgba.size, (255, 255, 255))
+                    background.paste(rgba, mask=rgba.split()[3])
+                    rgb = background
+                elif transposed.mode != "RGB":
+                    rgb = transposed.convert("RGB")
+                else:
+                    rgb = transposed.copy()
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            raise gr.Error(
+                f"Chat Attachment '{path.name}' could not be decoded as a valid image."
+            ) from exc
+
+        w, h = rgb.size
+        longest = max(w, h)
+        if longest > cls.QA_IMAGE_MAX_SIDE_PX and longest > 0:
+            scale = cls.QA_IMAGE_MAX_SIDE_PX / float(longest)
+            if w >= h:
+                new_w = cls.QA_IMAGE_MAX_SIDE_PX
+                new_h = max(1, int(round(h * scale)))
+            else:
+                new_h = cls.QA_IMAGE_MAX_SIDE_PX
+                new_w = max(1, int(round(w * scale)))
+            rgb = rgb.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            w, h = rgb.size
+
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=cls.QA_IMAGE_JPEG_QUALITY)
+        encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+        data_url = f"data:image/jpeg;base64,{encoded}"
+
+        if w > 0 and h > 0:
+            tile_tokens = 85 + 170 * math.ceil(w / 512) * math.ceil(h / 512)
+        else:
+            tile_tokens = cls._qa_image_tokens_default()
+        return data_url, tile_tokens
+
+    @classmethod
+    def _build_gradio_user_content(
+        cls, cleaned_question: str, attachments: list
+    ) -> str | list:
+        """Build Gradio 6 gr.Chatbot-compatible user content (plain str when no attachments)."""
+        if not attachments:
+            return cleaned_question
+        parts: list = []
+        for item in attachments:
+            path = cls._resolve_qa_attachment_path(item)
+            if path is not None:
+                parts.append({"path": str(path)})
+        if cleaned_question:
+            parts.append(cleaned_question)
+        if not parts:
+            return cleaned_question or "[Chat Attachment]"
+        return parts
+
+    @classmethod
     def _extract_chat_message_text(cls, content) -> str:
         if content is None:
             return ""
@@ -2173,33 +2529,213 @@ class PipelineService:
         return []
 
     @classmethod
+    def _normalize_chat_content(cls, content) -> str | list:
+        """Normalize a single Chatbot message content, preserving multimodal image items."""
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, list):
+            parts: list = []
+            text_parts: list[str] = []
+            has_image = False
+            for item in content:
+                if isinstance(item, str):
+                    cleaned = item.strip()
+                    if cleaned:
+                        parts.append(cleaned)
+                        text_parts.append(cleaned)
+                elif isinstance(item, dict):
+                    item_type = str(item.get("type") or "").strip().lower()
+                    if item_type == "image_url":
+                        image_url_obj = item.get("image_url")
+                        url = (
+                            image_url_obj.get("url")
+                            if isinstance(image_url_obj, dict)
+                            else None
+                        )
+                        if isinstance(url, str) and url.strip():
+                            parts.append(
+                                {"type": "image_url", "image_url": {"url": url.strip()}}
+                            )
+                            has_image = True
+                    elif cls._is_qa_file_item(item):
+                        parts.append(dict(item))
+                        has_image = True
+                    else:
+                        text_val = item.get("text") or item.get("content")
+                        if isinstance(text_val, str) and text_val.strip():
+                            cleaned = text_val.strip()
+                            parts.append(dict(item))
+                            text_parts.append(cleaned)
+                elif cls._is_qa_file_item(item):
+                    resolved = cls._resolve_qa_attachment_path(item)
+                    if resolved is not None:
+                        parts.append({"path": str(resolved)})
+                        has_image = True
+                elif hasattr(item, "text"):
+                    text_val = getattr(item, "text", None)
+                    if isinstance(text_val, str) and text_val.strip():
+                        cleaned = text_val.strip()
+                        parts.append(cleaned)
+                        text_parts.append(cleaned)
+            if not parts:
+                return ""
+            if not has_image:
+                return "\n".join(text_parts).strip()
+            return parts
+        if content is None:
+            return ""
+        return str(content).strip()
+
+    @classmethod
     def _normalize_chat_history(
         cls, chat_history: list | tuple | str | None
-    ) -> list[dict[str, str]]:
+    ) -> list[dict]:
         """Normalize Gradio Chatbot history (dict messages, objects, or 2-tuples) into role/content dicts."""
         entries = cls._coerce_chat_history(chat_history)
         if not entries:
             return []
-        normalized: list[dict[str, str]] = []
+        normalized: list[dict] = []
         for entry in entries:
             if isinstance(entry, dict):
                 role = str(entry.get("role", "")).strip().lower()
-                content = cls._extract_chat_message_text(entry.get("content"))
+                content = cls._normalize_chat_content(entry.get("content"))
                 if role in ("user", "assistant") and content:
                     normalized.append({"role": role, "content": content})
             elif isinstance(entry, (tuple, list)) and len(entry) == 2:
-                user_text = cls._extract_chat_message_text(entry[0])
-                assistant_text = cls._extract_chat_message_text(entry[1])
-                if user_text:
-                    normalized.append({"role": "user", "content": user_text})
-                if assistant_text:
-                    normalized.append({"role": "assistant", "content": assistant_text})
+                user_content = cls._normalize_chat_content(entry[0])
+                assistant_content = cls._normalize_chat_content(entry[1])
+                if user_content:
+                    normalized.append({"role": "user", "content": user_content})
+                if assistant_content:
+                    normalized.append({"role": "assistant", "content": assistant_content})
             elif hasattr(entry, "role") and hasattr(entry, "content"):
                 role = str(getattr(entry, "role", "")).strip().lower()
-                content = cls._extract_chat_message_text(getattr(entry, "content", ""))
+                content = cls._normalize_chat_content(getattr(entry, "content", ""))
                 if role in ("user", "assistant") and content:
                     normalized.append({"role": role, "content": content})
         return normalized
+
+    @classmethod
+    def _strip_message_images_to_placeholder(cls, message: dict) -> dict:
+        """Replace any image_url or Gradio file items in a message with '[User attached image]'."""
+        role = message.get("role", "user")
+        content = message.get("content")
+        if not isinstance(content, list):
+            return dict(message)
+        text_parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                if item.strip():
+                    text_parts.append(item.strip())
+            elif isinstance(item, dict):
+                item_type = str(item.get("type") or "").strip().lower()
+                if item_type == "image_url" or cls._is_qa_file_item(item):
+                    text_parts.append("[User attached image]")
+                else:
+                    text_val = item.get("text") or item.get("content")
+                    if isinstance(text_val, str) and text_val.strip():
+                        text_parts.append(text_val.strip())
+            elif cls._is_qa_file_item(item):
+                text_parts.append("[User attached image]")
+            elif hasattr(item, "text"):
+                text_val = getattr(item, "text", None)
+                if isinstance(text_val, str) and text_val.strip():
+                    text_parts.append(text_val.strip())
+        return {"role": role, "content": "\n".join(text_parts).strip()}
+
+    @classmethod
+    def _strip_images_from_history(cls, normalized_history: list[dict]) -> list[dict]:
+        return [
+            cls._strip_message_images_to_placeholder(msg) for msg in normalized_history
+        ]
+
+    @staticmethod
+    def _message_has_image(message: dict) -> bool:
+        content = message.get("content")
+        if not isinstance(content, list):
+            return False
+        for item in content:
+            if (
+                isinstance(item, dict)
+                and str(item.get("type") or "").strip().lower() == "image_url"
+            ):
+                return True
+        return False
+
+    def _translate_history_message_for_llm(
+        self, message: dict, image_token_map: dict[str, int]
+    ) -> dict:
+        """Translate a normalized history message (possibly holding Gradio file paths) into OpenAI blocks."""
+        role = message.get("role", "user")
+        content = message.get("content")
+        if isinstance(content, str):
+            return {"role": role, "content": content}
+        if not isinstance(content, list):
+            return {"role": role, "content": str(content or "")}
+
+        llm_parts: list[dict] = []
+        has_image = False
+        for item in content:
+            if isinstance(item, str):
+                if item.strip():
+                    llm_parts.append({"type": "text", "text": item.strip()})
+            elif isinstance(item, dict):
+                item_type = str(item.get("type") or "").strip().lower()
+                if item_type == "image_url":
+                    image_url_obj = item.get("image_url")
+                    url = (
+                        image_url_obj.get("url")
+                        if isinstance(image_url_obj, dict)
+                        else None
+                    )
+                    if isinstance(url, str) and url.strip():
+                        llm_parts.append(
+                            {"type": "image_url", "image_url": {"url": url.strip()}}
+                        )
+                        has_image = True
+                elif self._is_qa_file_item(item):
+                    path = self._resolve_qa_attachment_path(item)
+                    if path is not None and path.is_file():
+                        try:
+                            data_url, tile_tokens = self._load_and_encode_qa_image(path)
+                            image_token_map[data_url] = tile_tokens
+                            llm_parts.append(
+                                {"type": "image_url", "image_url": {"url": data_url}}
+                            )
+                            has_image = True
+                            continue
+                        except gr.Error:
+                            pass
+                    llm_parts.append({"type": "text", "text": "[User attached image]"})
+                else:
+                    text_val = item.get("text") or item.get("content")
+                    if isinstance(text_val, str) and text_val.strip():
+                        llm_parts.append({"type": "text", "text": text_val.strip()})
+            elif self._is_qa_file_item(item):
+                path = self._resolve_qa_attachment_path(item)
+                if path is not None and path.is_file():
+                    try:
+                        data_url, tile_tokens = self._load_and_encode_qa_image(path)
+                        image_token_map[data_url] = tile_tokens
+                        llm_parts.append(
+                            {"type": "image_url", "image_url": {"url": data_url}}
+                        )
+                        has_image = True
+                        continue
+                    except gr.Error:
+                        pass
+                llm_parts.append({"type": "text", "text": "[User attached image]"})
+            elif hasattr(item, "text"):
+                text_val = getattr(item, "text", None)
+                if isinstance(text_val, str) and text_val.strip():
+                    llm_parts.append({"type": "text", "text": text_val.strip()})
+
+        if not has_image:
+            text_only = "\n".join(
+                part["text"] for part in llm_parts if part.get("type") == "text"
+            ).strip()
+            return {"role": role, "content": text_only}
+        return {"role": role, "content": llm_parts}
 
     @staticmethod
     def _unwrap_repr_string(text: str) -> str:
@@ -2327,15 +2863,155 @@ class PipelineService:
             """
         ).strip()
 
+    @staticmethod
+    def _estimate_text_tokens(text: str) -> int:
+        """Deterministic UTF-8 byte-based token estimator without external tokenizers."""
+        if not text:
+            return 0
+        return math.ceil(len(str(text).encode("utf-8")) / 3)
+
+    @classmethod
+    def _estimate_message_tokens(
+        cls, message: dict, image_token_map: dict[str, int] | None = None
+    ) -> int:
+        """Estimate token footprint for a single chat message (text + image blocks)."""
+        tokens = cls.QA_MESSAGE_OVERHEAD_TOKENS
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            tokens += cls._estimate_text_tokens(content)
+        elif isinstance(content, list):
+            for item in content:
+                if isinstance(item, str):
+                    tokens += cls._estimate_text_tokens(item)
+                elif isinstance(item, dict):
+                    item_type = str(item.get("type") or "").strip().lower()
+                    if item_type == "image_url":
+                        url = (
+                            item.get("image_url", {}).get("url")
+                            if isinstance(item.get("image_url"), dict)
+                            else ""
+                        )
+                        if image_token_map and isinstance(url, str) and url in image_token_map:
+                            tokens += image_token_map[url]
+                        else:
+                            tokens += cls._qa_image_tokens_default()
+                    elif cls._is_qa_file_item(item):
+                        path = cls._resolve_qa_attachment_path(item)
+                        path_key = str(path) if path is not None else ""
+                        if image_token_map and path_key in image_token_map:
+                            tokens += image_token_map[path_key]
+                        else:
+                            tokens += cls._qa_image_tokens_default()
+                    else:
+                        text_val = item.get("text") or item.get("content")
+                        if isinstance(text_val, str):
+                            tokens += cls._estimate_text_tokens(text_val)
+                elif cls._is_qa_file_item(item):
+                    path = cls._resolve_qa_attachment_path(item)
+                    path_key = str(path) if path is not None else ""
+                    if image_token_map and path_key in image_token_map:
+                        tokens += image_token_map[path_key]
+                    else:
+                        tokens += cls._qa_image_tokens_default()
+                elif hasattr(item, "text"):
+                    text_val = getattr(item, "text", None)
+                    if isinstance(text_val, str):
+                        tokens += cls._estimate_text_tokens(text_val)
+        elif content is not None:
+            tokens += cls._estimate_text_tokens(str(content))
+        return tokens
+
+    @classmethod
+    def _estimate_qa_messages_tokens(
+        cls,
+        messages: list[dict],
+        system_prompt: str = "",
+        image_token_map: dict[str, int] | None = None,
+    ) -> int:
+        """Estimate total input tokens across all QnA messages and optional system prompt."""
+        total = sum(
+            cls._estimate_message_tokens(m, image_token_map=image_token_map)
+            for m in messages
+        )
+        if system_prompt:
+            total += cls._estimate_text_tokens(system_prompt) + cls.QA_SYSTEM_OVERHEAD_TOKENS
+        return total
+
+    @classmethod
+    def _resolve_qa_token_budget(
+        cls,
+        model: str,
+        *,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+    ) -> dict[str, int]:
+        """Compute context window, clamped completion/reasoning reserve, and input budget."""
+        context_window = cls._qa_context_window_tokens()
+        safety_ratio = cls._qa_safety_ratio()
+        usable_window = max(256, int(context_window * safety_ratio))
+        qa_max_tokens = cls._qa_max_tokens(model) if max_tokens is None else max_tokens
+
+        effort = normalize_reasoning_effort(reasoning_effort)
+        reasoning_enabled = effort is not None and effort != REASONING_EFFORT_NONE
+        if (
+            reasoning_enabled
+            and not os.getenv("LLM_NOTES_QA_MAX_TOKENS", "").strip()
+            and not LLMService._is_reasoning_model(model)
+        ):
+            raw_reserve = max(qa_max_tokens, cls.DEFAULT_REASONING_QA_MAX_TOKENS)
+        else:
+            raw_reserve = qa_max_tokens
+
+        half_window = usable_window // 2
+        reserved_completion = min(raw_reserve, half_window)
+        available_input_tokens = max(1, usable_window - reserved_completion)
+        effective_max_tokens = min(qa_max_tokens, half_window)
+        return {
+            "context_window": context_window,
+            "usable_window": usable_window,
+            "reserved_completion": reserved_completion,
+            "available_input_tokens": available_input_tokens,
+            "effective_max_tokens": effective_max_tokens,
+        }
+
+    @classmethod
+    def _format_qa_inline_notice(cls, report: QABudgetReport) -> str:
+        """Build a concise canonical inline notice only when budget or digest caveats apply."""
+        if not report.budget_limit_reached and not report.is_condensed_digest:
+            return ""
+        parts: list[str] = []
+        if report.budget_limit_reached:
+            trimmed_labels = [
+                cls._QA_SECTION_DISPLAY_LABELS.get(section, section)
+                for section in report.trimmed_sections
+            ]
+            if trimmed_labels:
+                parts.append(
+                    "Meeting Chat context budget was reached; trimmed lower-priority context "
+                    f"({', '.join(trimmed_labels)}) to fit within the model window."
+                )
+            else:
+                parts.append(
+                    "Meeting Chat context budget was reached to fit within the model window."
+                )
+        if report.is_condensed_digest:
+            parts.append(
+                "Answered using the condensed Transcript digest rather than the full verbatim Transcript."
+            )
+        return f"\n\n---\n_Note: {' '.join(parts)}_"
+
     @classmethod
     def _build_qa_grounding_message(
         cls,
         meeting_context: dict,
         *,
-        question: str,
+        question: str = "",
         transcript_char_limit: int | None = None,
         notes_char_limit: int | None = None,
+        include_ocr_text: bool = True,
+        ocr_char_limit: int | None = None,
     ) -> str:
+        del question  # Current question is sent as the final user turn in messages[-1].
         info = meeting_context.get("info") if isinstance(meeting_context.get("info"), dict) else {}
         filename = info.get("filename") or "Unknown"
         duration_str = info.get("duration_str") or "N/A"
@@ -2345,14 +3021,14 @@ class PipelineService:
 
         markdown_notes = str(meeting_context.get("markdown_notes") or "").strip()
         if notes_char_limit is not None and notes_char_limit >= 0:
-            markdown_notes = markdown_notes[:notes_char_limit]
+            markdown_notes = markdown_notes[:notes_char_limit].strip()
 
         transcript_source_label = (
             str(meeting_context.get("transcript_source_label") or "transcript").strip()
         )
         transcript_evidence = str(meeting_context.get("transcript_evidence") or "").strip()
         if transcript_char_limit is not None and transcript_char_limit >= 0:
-            transcript_evidence = transcript_evidence[:transcript_char_limit]
+            transcript_evidence = transcript_evidence[:transcript_char_limit].strip()
 
         frames_metadata = meeting_context.get("frames_metadata") or []
         if frames_metadata:
@@ -2362,126 +3038,262 @@ class PipelineService:
                     continue
                 idx = frame.get("index", i)
                 time_str = frame.get("time_str", "N/A")
-                ocr_text = str(frame.get("ocr_text") or "").strip()
-                keywords = frame.get("ocr_keywords") or []
                 line = f"[Screenshot {idx} at {time_str}]: Captured frame."
-                if ocr_text:
-                    line += f" OCR text hint: {ocr_text}"
-                if keywords:
-                    line += f" (keywords: {', '.join(str(k) for k in keywords)})"
+                if include_ocr_text:
+                    ocr_text = str(frame.get("ocr_text") or "").strip()
+                    keywords = frame.get("ocr_keywords") or []
+                    if ocr_char_limit is not None and ocr_char_limit >= 0:
+                        ocr_text = ocr_text[:ocr_char_limit].strip()
+                        if ocr_char_limit == 0:
+                            keywords = []
+                    if ocr_text:
+                        line += f" OCR text hint: {ocr_text}"
+                    if keywords:
+                        line += f" (keywords: {', '.join(str(k) for k in keywords)})"
                 frame_lines.append(line)
             frames_section = "\n".join(frame_lines) if frame_lines else "No screenshots captured."
         else:
             frames_section = "No screenshots captured (transcript-only mode)."
 
-        return textwrap.dedent(
-            f"""
-            Meeting Context
-            Recording: {filename}
-            Duration: {duration_str} | Resolution: {resolution}
-            Notes style: {notes_style} | Output language: {output_language}
-
-            Captured Screenshots & OCR Metadata:
-            {frames_section}
-
-            Generated Meeting Minutes:
-            {markdown_notes}
-
-            Transcript Evidence ({transcript_source_label}):
-            {transcript_evidence}
-
-            Answer the user's question using the meeting context above. Cite relevant timestamps, speakers, or screenshot numbers when available, and state clearly if something was not mentioned in the meeting.
-            Current question: {question}
-            """
-        ).strip()
+        sections = [
+            "Meeting Context",
+            f"Recording: {filename}",
+            f"Duration: {duration_str} | Resolution: {resolution}",
+            f"Notes style: {notes_style} | Output language: {output_language}",
+            "",
+            "Captured Screenshots & OCR Metadata:",
+            frames_section,
+        ]
+        if markdown_notes:
+            sections.extend(["", "Generated Meeting Minutes:", markdown_notes])
+        if transcript_evidence:
+            sections.extend(
+                ["", f"Transcript Evidence ({transcript_source_label}):", transcript_evidence]
+            )
+        sections.extend(
+            [
+                "",
+                "Answer the user's question using the meeting context above. "
+                "Cite relevant timestamps, speakers, or screenshot numbers when available, "
+                "and state clearly if something was not mentioned in the meeting.",
+            ]
+        )
+        return "\n".join(sections).strip()
 
     def _assemble_budgeted_qa_messages(
         self,
         *,
         meeting_context: dict,
-        normalized_history: list[dict[str, str]],
+        normalized_history: list[dict],
         question: str,
         model: str,
-        max_tokens: int,
+        max_tokens: int | None = None,
         system_prompt: str,
-    ) -> list[dict[str, str]]:
-        """Assemble grounding context, bounded history turns, and current question within byte budget."""
-        budget_bytes = self._chat_request_budget_bytes()
+        reasoning_effort: str | None = None,
+        attachments: list | None = None,
+    ) -> tuple[list[dict], QABudgetReport]:
+        """Assemble grounding context, history turns, and question within QnA token budget."""
+        attachment_list = [a for a in (attachments or []) if a is not None]
+        max_images = self._qa_max_images_per_turn()
+        if len(attachment_list) > max_images:
+            raise gr.Error(
+                f"Too many Chat Attachments ({len(attachment_list)}). "
+                f"Please attach at most {max_images} images per turn."
+            )
+
+        image_token_map: dict[str, int] = {}
+        current_image_blocks: list[dict] = []
+        for item in attachment_list:
+            data_url, tile_tokens = self._load_and_encode_qa_image(item)
+            image_token_map[data_url] = tile_tokens
+            current_image_blocks.append(
+                {"type": "image_url", "image_url": {"url": data_url}}
+            )
+
+        cleaned_question = (question or "").strip()
+        if current_image_blocks:
+            current_parts: list[dict] = []
+            if cleaned_question:
+                current_parts.append({"type": "text", "text": cleaned_question})
+            current_parts.extend(current_image_blocks)
+            current_user_content: str | list[dict] = current_parts
+        else:
+            current_user_content = question
+
+        budget = self._resolve_qa_token_budget(
+            model, max_tokens=max_tokens, reasoning_effort=reasoning_effort
+        )
+        available_input_tokens = budget["available_input_tokens"]
+
         raw_transcript = str(meeting_context.get("transcript_evidence") or "").strip()
         raw_notes = str(meeting_context.get("markdown_notes") or "").strip()
-        transcript_limit = min(len(raw_transcript), self._direct_transcript_char_limit())
-        notes_limit = len(raw_notes)
-        history_slice = list(normalized_history)
+        frames_metadata = meeting_context.get("frames_metadata") or []
+        max_frame_ocr_len = max(
+            (
+                len(str(frame.get("ocr_text") or "").strip())
+                for frame in frames_metadata
+                if isinstance(frame, dict)
+            ),
+            default=0,
+        )
+        has_frame_ocr_or_keywords = any(
+            isinstance(frame, dict)
+            and (str(frame.get("ocr_text") or "").strip() or (frame.get("ocr_keywords") or []))
+            for frame in frames_metadata
+        )
 
-        def _make_messages(tx_limit: int, md_limit: int, hist: list[dict[str, str]]) -> list[dict[str, str]]:
+        transcript_limit = len(raw_transcript)
+        notes_limit = len(raw_notes)
+        history_slice = [
+            self._translate_history_message_for_llm(msg, image_token_map)
+            for msg in normalized_history
+        ]
+        include_ocr_text = True
+        ocr_char_limit: int | None = None
+        trimmed_sections: list[str] = []
+
+        def _record_trimmed(section: str) -> None:
+            if section not in trimmed_sections:
+                trimmed_sections.append(section)
+
+        def _make_messages(
+            tx_limit: int,
+            md_limit: int,
+            hist: list[dict],
+            inc_ocr: bool,
+            ocr_lim: int | None,
+        ) -> list[dict]:
             grounding = self._build_qa_grounding_message(
                 meeting_context,
                 question=question,
                 transcript_char_limit=tx_limit,
                 notes_char_limit=md_limit,
+                include_ocr_text=inc_ocr,
+                ocr_char_limit=ocr_lim,
             )
             return [
                 {"role": "user", "content": grounding},
                 *hist,
-                {"role": "user", "content": question},
+                {"role": "user", "content": current_user_content},
             ]
 
-        messages = _make_messages(transcript_limit, notes_limit, history_slice)
-        if not self._chat_request_exceeds_budget(
-            messages, model=model, max_tokens=max_tokens, system_prompt=system_prompt
-        ):
-            return messages
+        messages = _make_messages(
+            transcript_limit, notes_limit, history_slice, include_ocr_text, ocr_char_limit
+        )
+        estimated_input = self._estimate_qa_messages_tokens(
+            messages, system_prompt=system_prompt, image_token_map=image_token_map
+        )
 
-        # Step 1: Trim oldest conversation turns from chat_history (in pairs when possible)
-        while history_slice and self._chat_request_exceeds_budget(
-            messages, model=model, max_tokens=max_tokens, system_prompt=system_prompt
-        ):
+        # Step 1a: Strip image blocks in older chat_history turns to "[User attached image]" first
+        for idx in range(len(history_slice)):
+            if estimated_input <= available_input_tokens:
+                break
+            if self._message_has_image(history_slice[idx]):
+                _record_trimmed("chat_images")
+                history_slice[idx] = self._strip_message_images_to_placeholder(
+                    history_slice[idx]
+                )
+                messages = _make_messages(
+                    transcript_limit,
+                    notes_limit,
+                    history_slice,
+                    include_ocr_text,
+                    ocr_char_limit,
+                )
+                estimated_input = self._estimate_qa_messages_tokens(
+                    messages, system_prompt=system_prompt, image_token_map=image_token_map
+                )
+
+        # Step 1b: Trim oldest chat_history turns (in user/assistant pairs when possible)
+        while history_slice and estimated_input > available_input_tokens:
+            _record_trimmed("chat_history")
             if (
                 len(history_slice) >= 2
-                and history_slice[0]["role"] == "user"
-                and history_slice[1]["role"] == "assistant"
+                and history_slice[0].get("role") == "user"
+                and history_slice[1].get("role") == "assistant"
             ):
                 history_slice = history_slice[2:]
             else:
                 history_slice = history_slice[1:]
-            messages = _make_messages(transcript_limit, notes_limit, history_slice)
+            messages = _make_messages(
+                transcript_limit, notes_limit, history_slice, include_ocr_text, ocr_char_limit
+            )
+            estimated_input = self._estimate_qa_messages_tokens(
+                messages, system_prompt=system_prompt, image_token_map=image_token_map
+            )
 
-        # Step 2: Bound transcript evidence if grounding message still exceeds budget
-        while transcript_limit > 200 and self._chat_request_exceeds_budget(
-            messages, model=model, max_tokens=max_tokens, system_prompt=system_prompt
-        ):
-            next_limit = max(200, transcript_limit // 2)
-            messages = _make_messages(next_limit, notes_limit, history_slice)
-            if next_limit == transcript_limit:
-                break
-            transcript_limit = next_limit
+        # Step 2: Trim derived markdown_notes down to 0 before touching primary evidence
+        while notes_limit > 0 and estimated_input > available_input_tokens:
+            _record_trimmed("markdown_notes")
+            notes_limit = notes_limit // 2
+            messages = _make_messages(
+                transcript_limit, notes_limit, history_slice, include_ocr_text, ocr_char_limit
+            )
+            estimated_input = self._estimate_qa_messages_tokens(
+                messages, system_prompt=system_prompt, image_token_map=image_token_map
+            )
 
-        # Step 3: Bound markdown notes if still exceeding budget under extreme limits
-        while notes_limit > 200 and self._chat_request_exceeds_budget(
-            messages, model=model, max_tokens=max_tokens, system_prompt=system_prompt
-        ):
-            next_limit = max(200, notes_limit // 2)
-            messages = _make_messages(transcript_limit, next_limit, history_slice)
-            if next_limit == notes_limit:
-                break
-            notes_limit = next_limit
+        # Step 3: Trim Screenshot OCR text + ocr_keywords while preserving Screenshot indices/timestamps
+        if has_frame_ocr_or_keywords and estimated_input > available_input_tokens:
+            if max_frame_ocr_len > 0:
+                ocr_char_limit = max_frame_ocr_len
+                while ocr_char_limit > 0 and estimated_input > available_input_tokens:
+                    _record_trimmed("frames_ocr")
+                    ocr_char_limit = ocr_char_limit // 2
+                    messages = _make_messages(
+                        transcript_limit,
+                        notes_limit,
+                        history_slice,
+                        include_ocr_text,
+                        ocr_char_limit,
+                    )
+                    estimated_input = self._estimate_qa_messages_tokens(
+                        messages,
+                        system_prompt=system_prompt,
+                        image_token_map=image_token_map,
+                    )
+            if include_ocr_text and estimated_input > available_input_tokens:
+                _record_trimmed("frames_ocr")
+                include_ocr_text = False
+                ocr_char_limit = 0
+                messages = _make_messages(
+                    transcript_limit,
+                    notes_limit,
+                    history_slice,
+                    include_ocr_text,
+                    ocr_char_limit,
+                )
+                estimated_input = self._estimate_qa_messages_tokens(
+                    messages,
+                    system_prompt=system_prompt,
+                    image_token_map=image_token_map,
+                )
 
-        # Step 4: If budget is still exceeded (e.g. tight budget), binary-search transcript and notes down to 0
-        if self._chat_request_exceeds_budget(
-            messages, model=model, max_tokens=max_tokens, system_prompt=system_prompt
-        ):
-            while transcript_limit > 0 and self._chat_request_exceeds_budget(
-                messages, model=model, max_tokens=max_tokens, system_prompt=system_prompt
-            ):
-                transcript_limit = transcript_limit // 2
-                messages = _make_messages(transcript_limit, notes_limit, history_slice)
-            while notes_limit > 0 and self._chat_request_exceeds_budget(
-                messages, model=model, max_tokens=max_tokens, system_prompt=system_prompt
-            ):
-                notes_limit = notes_limit // 2
-                messages = _make_messages(transcript_limit, notes_limit, history_slice)
+        # Step 4: Trim transcript_evidence down to 0 only as last resort
+        while transcript_limit > 0 and estimated_input > available_input_tokens:
+            _record_trimmed("transcript_evidence")
+            transcript_limit = transcript_limit // 2
+            messages = _make_messages(
+                transcript_limit, notes_limit, history_slice, include_ocr_text, ocr_char_limit
+            )
+            estimated_input = self._estimate_qa_messages_tokens(
+                messages, system_prompt=system_prompt, image_token_map=image_token_map
+            )
 
-        return messages
+        is_condensed_digest = bool(meeting_context.get("is_condensed_digest")) or (
+            "digest" in str(meeting_context.get("transcript_source_label") or "").lower()
+        )
+        report = QABudgetReport(
+            budget_limit_reached=bool(trimmed_sections)
+            or (estimated_input > available_input_tokens),
+            trimmed_sections=tuple(trimmed_sections),
+            is_condensed_digest=is_condensed_digest,
+            estimated_input_tokens=estimated_input,
+            reserved_completion_tokens=budget["reserved_completion"],
+            usable_window_tokens=budget["usable_window"],
+            context_window_tokens=budget["context_window"],
+        )
+        return messages, report
 
     def query_meeting(
         self,
@@ -2493,12 +3305,14 @@ class PipelineService:
         model: str,
         output_language: str | None = None,
         reasoning_effort: str | None = None,
-    ) -> tuple[str, list[dict[str, str]]]:
+        attachments: list | None = None,
+    ) -> QAReplyResult:
         """Answer a follow-up question grounded in the active session's ``MeetingContext``."""
         normalized_history = self._normalize_chat_history(chat_history)
         cleaned_question = (question or "").strip()
-        if not cleaned_question:
-            return "", normalized_history
+        attachment_list = [a for a in (attachments or []) if a is not None]
+        if not cleaned_question and not attachment_list:
+            return QAReplyResult(("", normalized_history), budget_report=None)
 
         if not self._is_valid_meeting_context(meeting_context):
             raise gr.Error(
@@ -2517,32 +3331,80 @@ class PipelineService:
         )
         system_prompt = self._build_qa_system_prompt(effective_language)
         qa_max_tokens = self._qa_max_tokens(model)
-        messages = self._assemble_budgeted_qa_messages(
+        messages, budget_report = self._assemble_budgeted_qa_messages(
             meeting_context=meeting_context,
             normalized_history=normalized_history,
             question=cleaned_question,
             model=model,
             max_tokens=qa_max_tokens,
             system_prompt=system_prompt,
+            reasoning_effort=reasoning_effort,
+            attachments=attachment_list,
         )
+        effective_max_tokens = min(qa_max_tokens, budget_report.usable_window_tokens // 2)
 
-        with self.llm_service.reasoning_effort(reasoning_effort):
-            reply = self._call_llm_with_length_retry(
-                messages,
-                base_url=base_url,
-                api_key=api_key,
+        try:
+            with self.llm_service.reasoning_effort(reasoning_effort):
+                reply = self._call_llm_with_length_retry(
+                    messages,
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    max_tokens=effective_max_tokens,
+                    stage="meeting_qa",
+                    system_prompt=system_prompt,
+                ).strip()
+        except Exception as exc:
+            if not self._is_vision_unsupported_error(exc):
+                raise
+            if attachment_list:
+                raise gr.Error(
+                    f"Model '{model}' does not support image Chat Attachments. "
+                    "Please select a vision-capable model in Provider Settings or remove the Chat Attachment."
+                ) from exc
+            stripped_history = self._strip_images_from_history(normalized_history)
+            if stripped_history == normalized_history:
+                raise gr.Error(
+                    f"Model '{model}' rejected the multimodal request. "
+                    "Please check your model in Provider Settings and try again."
+                ) from exc
+            messages, budget_report = self._assemble_budgeted_qa_messages(
+                meeting_context=meeting_context,
+                normalized_history=stripped_history,
+                question=cleaned_question,
                 model=model,
                 max_tokens=qa_max_tokens,
-                stage="meeting_qa",
                 system_prompt=system_prompt,
-            ).strip()
+                reasoning_effort=reasoning_effort,
+                attachments=None,
+            )
+            effective_max_tokens = min(
+                qa_max_tokens, budget_report.usable_window_tokens // 2
+            )
+            with self.llm_service.reasoning_effort(reasoning_effort):
+                reply = self._call_llm_with_length_retry(
+                    messages,
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    max_tokens=effective_max_tokens,
+                    stage="meeting_qa",
+                    system_prompt=system_prompt,
+                ).strip()
 
+        inline_notice = self._format_qa_inline_notice(budget_report)
+        if inline_notice:
+            reply = f"{reply}{inline_notice}"
+
+        user_history_content = self._build_gradio_user_content(
+            cleaned_question, attachment_list
+        )
         updated_history = [
             *normalized_history,
-            {"role": "user", "content": cleaned_question},
+            {"role": "user", "content": user_history_content},
             {"role": "assistant", "content": reply},
         ]
-        return reply, updated_history
+        return QAReplyResult((reply, updated_history), budget_report=budget_report)
 
     def query_meeting_safe(
         self,
@@ -2554,21 +3416,26 @@ class PipelineService:
         model: str,
         output_language: str | None = None,
         reasoning_effort: str | None = None,
-    ) -> tuple[str, list[dict[str, str]]]:
+        attachments: list | None = None,
+    ) -> QAReplyResult:
         """UI-safe wrapper for ``query_meeting`` that surfaces friendly inline feedback."""
         normalized_history = self._normalize_chat_history(chat_history)
         cleaned_question = (question or "").strip()
-        if not cleaned_question:
-            return "", normalized_history
+        attachment_list = [a for a in (attachments or []) if a is not None]
+        if not cleaned_question and not attachment_list:
+            return QAReplyResult(("", normalized_history), budget_report=None)
 
+        user_history_content = self._build_gradio_user_content(
+            cleaned_question, attachment_list
+        )
         if not self._is_valid_meeting_context(meeting_context):
             msg = "Please generate meeting notes first before asking questions about the meeting."
             updated_history = [
                 *normalized_history,
-                {"role": "user", "content": cleaned_question},
+                {"role": "user", "content": user_history_content},
                 {"role": "assistant", "content": msg},
             ]
-            return msg, updated_history
+            return QAReplyResult((msg, updated_history), budget_report=None)
 
         try:
             return self.query_meeting(
@@ -2580,6 +3447,7 @@ class PipelineService:
                 model,
                 output_language=output_language,
                 reasoning_effort=reasoning_effort,
+                attachments=attachment_list,
             )
         except gr.Error as e:
             msg = str(e)
@@ -2591,10 +3459,10 @@ class PipelineService:
 
         updated_history = [
             *normalized_history,
-            {"role": "user", "content": cleaned_question},
+            {"role": "user", "content": user_history_content},
             {"role": "assistant", "content": msg},
         ]
-        return msg, updated_history
+        return QAReplyResult((msg, updated_history), budget_report=None)
 
     # ------------------------------------------------------------------
     # Obsidian Vault Export (Tickets 02 & 03)
@@ -3624,4 +4492,3 @@ class PipelineService:
             "copied_screenshots": copied_screenshots,
             "message": f"Exported Meeting Notes to {target_dir}.",
         }
-

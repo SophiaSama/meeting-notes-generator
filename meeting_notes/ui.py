@@ -1,3 +1,4 @@
+from datetime import datetime
 import os
 from pathlib import Path
 import re
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import time
 from typing import Any, Callable
+import uuid
 
 from .bootstrap import ProxyDefaults, setup_runtime_environment
 
@@ -16,7 +18,7 @@ import gradio as gr
 
 from .llm import REASONING_EFFORT_CHOICES, LLMService
 from .notes import NotesService
-from .pipeline import PipelineService
+from .pipeline import MeetingContext, PipelineService
 from .themes import (
     APPLY_THEME_JS,
     DEFAULT_THEME,
@@ -32,6 +34,7 @@ from .views import (
     begin_generation,
     complete_generation,
     fail_generation,
+    fail_regeneration_preserving_results,
     format_elapsed_time,
     format_obsidian_export_success,
     format_obsidian_overwrite_warning,
@@ -95,7 +98,7 @@ html body {
     white-space: nowrap !important;
 }
 .chat-input-row {
-    align-items: stretch !important;
+    align-items: flex-end !important;
     gap: 8px !important;
 }
 .subtitle   { font-size: 13px; color: var(--body-text-color-subdued); margin-top: 2px; }
@@ -641,6 +644,28 @@ html body {
     outline: 2px solid var(--color-accent) !important;
     outline-offset: 2px !important;
 }
+/* Notes Version Selector & Meeting Chat Budget Status */
+.notes-version-selector {
+    background: var(--block-background-fill);
+    border: 1px solid var(--input-border-color, #cbd5e1);
+    border-radius: var(--block-radius, 8px);
+    color: var(--body-text-color);
+    margin-bottom: 6px;
+}
+.qa-budget-status {
+    background: var(--block-background-fill);
+    border: 1px solid var(--input-border-color, #cbd5e1);
+    border-radius: var(--block-radius, 8px);
+    color: var(--body-text-color);
+    font-size: 12.5px;
+    line-height: 1.45;
+    padding: 8px 12px;
+    margin-bottom: 8px;
+}
+.qa-budget-status p {
+    margin: 0;
+    color: var(--body-text-color);
+}
 footer      { display: none !important; }
 """
 
@@ -1086,6 +1111,53 @@ class MeetingNotesApp:
         """Confirm Screenshots tab button visibility after TabItem mounts in Gradio 6."""
         return gr.update(visible=bool(thumbnails))
 
+    @staticmethod
+    def _find_version_by_id(
+        versions: list[dict] | None,
+        generation_id: str | None,
+    ) -> dict | None:
+        if not generation_id or not versions:
+            return None
+        for entry in versions:
+            if isinstance(entry, dict) and entry.get("generation_id") == generation_id:
+                return entry
+        return None
+
+    @staticmethod
+    def _version_dropdown_choices(versions: list[dict] | None) -> list[tuple[str, str]]:
+        return [
+            (str(v.get("version_label") or v.get("generation_id")), str(v["generation_id"]))
+            for v in (versions or [])
+            if isinstance(v, dict) and v.get("generation_id")
+        ]
+
+    @staticmethod
+    def _compute_effective_source_signature(
+        *,
+        video_file=None,
+        transcript_file=None,
+    ) -> str:
+        """Compute source signature, falling back to normalized path when mock files are absent on disk."""
+        sig = PipelineService.compute_source_signature(
+            video_file=video_file,
+            transcript_file=transcript_file,
+        )
+        if sig:
+            return sig
+        if video_file is not None and not (isinstance(video_file, str) and not video_file.strip()):
+            video_path = PipelineService._resolve_optional_file_path(
+                video_file, keys=("path", "video", "name")
+            )
+            return f"path:video:{video_path or str(video_file).strip()}"
+        if transcript_file is not None and not (
+            isinstance(transcript_file, str) and not transcript_file.strip()
+        ):
+            tx_path = PipelineService._resolve_optional_file_path(
+                transcript_file, keys=("path", "name")
+            )
+            return f"path:transcript:{tx_path or str(transcript_file).strip()}"
+        return ""
+
     def _on_generate_click(
         self,
         video_file,
@@ -1098,9 +1170,17 @@ class MeetingNotesApp:
         output_language,
         transcript_file=None,
         reasoning_effort=None,
+        meeting_versions=None,
+        active_generation_id=None,
+        chat_histories=None,
+        qa_budget_statuses=None,
+        prev_thumbnails=None,
+        prev_notes_text="",
+        prev_html_notes="",
+        prev_out_path=None,
         progress=gr.Progress(track_tqdm=False),
     ):
-        """Generate notes, store the session's MeetingContext, and reset prior Q&A chat."""
+        """Generate notes, manage versioned MeetingContext history, and isolate Q&A sessions."""
         is_transcript_only = bool(transcript_file and not video_file)
         if isinstance(progress, StageProgressTracker):
             tracker = progress
@@ -1109,6 +1189,25 @@ class MeetingNotesApp:
                 progress_fn=progress,
                 is_transcript_only=is_transcript_only,
             )
+
+        prior_versions = [
+            dict(v) for v in (meeting_versions or []) if isinstance(v, dict)
+        ]
+        prior_histories = {
+            k: list(val)
+            for k, val in (chat_histories or {}).items()
+            if isinstance(val, list)
+        }
+        prior_statuses = {k: str(val) for k, val in (qa_budget_statuses or {}).items()}
+        candidate_sig = self._compute_effective_source_signature(
+            video_file=video_file,
+            transcript_file=transcript_file,
+        )
+        existing_sig = (
+            str(prior_versions[-1].get("source_signature") or "").strip()
+            if prior_versions
+            else ""
+        )
 
         error_msg = None
         thumbnails, notes_text, html_notes, out_path, meeting_context = [], "", "", None, None
@@ -1138,15 +1237,145 @@ class MeetingNotesApp:
             error_msg = str(exc)
 
         if error_msg or meeting_context is None:
-            state = fail_generation(error_msg or "")
+            is_same_source_failure = bool(
+                prior_versions
+                and candidate_sig
+                and existing_sig
+                and candidate_sig == existing_sig
+            )
+            if is_same_source_failure:
+                active_ctx = (
+                    self._find_version_by_id(prior_versions, active_generation_id)
+                    or prior_versions[-1]
+                )
+                resolved_active_id = str(active_ctx.get("generation_id") or "")
+                active_history = list(prior_histories.get(resolved_active_id, []))
+                active_status = prior_statuses.get(resolved_active_id) or (
+                    PipelineService.format_qa_budget_status(
+                        None,
+                        version_label=str(active_ctx.get("version_label") or ""),
+                    )
+                )
+                state = fail_regeneration_preserving_results(
+                    error_msg or "",
+                    previous_thumbnails=list(prev_thumbnails or []),
+                    previous_notes_text=prev_notes_text or "",
+                    previous_html_notes=prev_html_notes or "",
+                    previous_out_path=prev_out_path,
+                    previous_meeting_context=active_ctx,
+                    starter_visible=not bool(active_history),
+                )
+                versions = prior_versions
+                active_id = resolved_active_id or None
+                histories = prior_histories
+                statuses = prior_statuses
+                chatbot_val = active_history
+                selector_update = gr.update(
+                    choices=self._version_dropdown_choices(versions),
+                    value=active_id,
+                    visible=bool(versions),
+                )
+                status_update = gr.update(
+                    value=active_status,
+                    visible=bool(active_status),
+                )
+            else:
+                state = fail_generation(error_msg or "")
+                versions = []
+                active_id = None
+                histories = {}
+                statuses = {}
+                chatbot_val = []
+                selector_update = gr.update(choices=[], value=None, visible=False)
+                status_update = gr.update(value="", visible=False)
         else:
+            ctx = MeetingContext(meeting_context)
+            effective_sig = (
+                str(ctx.get("source_signature") or "").strip() or candidate_sig
+            )
+            is_same_source_success = bool(
+                prior_versions
+                and effective_sig
+                and existing_sig
+                and effective_sig == existing_sig
+            )
+
+            ctx["generation_id"] = (
+                str(ctx.get("generation_id") or "").strip() or str(uuid.uuid4())
+            )
+            ctx["created_at"] = (
+                str(ctx.get("created_at") or "").strip()
+                or datetime.now().strftime("%H:%M:%S")
+            )
+            if ctx.get("model") is None:
+                ctx["model"] = str(model or "").strip()
+            else:
+                ctx["model"] = str(ctx.get("model") or "").strip()
+            ctx["notes_style"] = str(
+                ctx.get("notes_style") or notes_style or "Executive Summary"
+            )
+            ctx["output_language"] = str(
+                ctx.get("output_language") or output_language or "English"
+            )
+            ctx["source_signature"] = effective_sig
+
+            if is_same_source_success:
+                next_ver = (
+                    max(int(v.get("version_number", 0) or 0) for v in prior_versions)
+                    + 1
+                )
+                versions = list(prior_versions)
+                histories = dict(prior_histories)
+                statuses = dict(prior_statuses)
+            else:
+                next_ver = 1
+                versions = []
+                histories = {}
+                statuses = {}
+
+            existing_label = str(ctx.get("version_label") or "").strip()
+            if existing_label and int(ctx.get("version_number") or 1) == next_ver:
+                version_label = existing_label
+            else:
+                version_label = (
+                    f"v{next_ver} · {ctx['notes_style']} · {ctx['output_language']} · "
+                    f"{ctx['model'] or 'default'} · {ctx['created_at']}"
+                )
+            ctx["version_number"] = next_ver
+            ctx["version_label"] = version_label
+
+            versions.append(ctx)
+            max_versions = max(1, int(PipelineService.max_note_versions()))
+            while len(versions) > max_versions:
+                evicted = versions.pop(0)
+                evicted_id = evicted.get("generation_id")
+                if evicted_id:
+                    histories.pop(evicted_id, None)
+                    statuses.pop(evicted_id, None)
+
+            new_id = str(ctx["generation_id"])
+            active_id = new_id
+            histories[new_id] = []
+            ready_status = PipelineService.format_qa_budget_status(
+                None,
+                version_label=version_label,
+            )
+            statuses[new_id] = ready_status
+            chatbot_val = []
+
             state = complete_generation(
                 thumbnails=thumbnails,
                 notes_text=notes_text,
                 html_notes=html_notes,
                 out_path=out_path,
-                meeting_context=meeting_context,
+                meeting_context=ctx,
             )
+            selector_update = gr.update(
+                choices=self._version_dropdown_choices(versions),
+                value=active_id,
+                visible=True,
+            )
+            status_update = gr.update(value=ready_status, visible=True)
 
         return (
             state.thumbnails,
@@ -1154,9 +1383,15 @@ class MeetingNotesApp:
             self._wrap_html_preview(to_embedded_html(state.html_notes)),
             state.out_path,
             state.meeting_context,
-            [],
-            "",
+            chatbot_val,
+            {"text": "", "files": []},
             *self._adapt_results_updates(state),
+            versions,
+            active_id,
+            histories,
+            statuses,
+            selector_update,
+            status_update,
         )
 
     @staticmethod
@@ -1176,6 +1411,64 @@ class MeetingNotesApp:
             )
         return f'<article class="meeting-notes-article">{html_notes}</article>'
 
+    def _on_version_select(
+        self,
+        selected_generation_id,
+        meeting_versions,
+        chat_histories,
+        qa_budget_statuses,
+    ):
+        """Switch active Notes Version in Meeting Chat without altering Meeting Notes tab outputs."""
+        versions = [dict(v) for v in (meeting_versions or []) if isinstance(v, dict)]
+        histories = {
+            k: list(val)
+            for k, val in (chat_histories or {}).items()
+            if isinstance(val, list)
+        }
+        statuses = {k: str(val) for k, val in (qa_budget_statuses or {}).items()}
+
+        selected_ctx = self._find_version_by_id(versions, selected_generation_id)
+        if selected_ctx is None:
+            return (
+                None,
+                None,
+                [],
+                gr.update(value="", visible=False),
+                gr.update(visible=False),
+            )
+
+        resolved_id = str(selected_ctx["generation_id"])
+        selected_history = list(histories.get(resolved_id, []))
+        default_status = PipelineService.format_qa_budget_status(
+            None,
+            version_label=str(selected_ctx.get("version_label") or ""),
+        )
+        status_text = statuses.get(resolved_id, default_status)
+        return (
+            resolved_id,
+            selected_ctx,
+            selected_history,
+            gr.update(value=status_text, visible=bool(status_text)),
+            gr.update(visible=not bool(selected_history)),
+        )
+
+    @staticmethod
+    def _parse_chat_input_payload(question_payload) -> tuple[str, list]:
+        """Parse str, dict, or Gradio MultimodalData payload into (text, attachments)."""
+        if isinstance(question_payload, dict):
+            text = str(question_payload.get("text") or "")
+            raw_files = question_payload.get("files")
+            files = list(raw_files) if isinstance(raw_files, (list, tuple)) else []
+            return text, files
+        if hasattr(question_payload, "text") and hasattr(question_payload, "files"):
+            text = str(getattr(question_payload, "text") or "")
+            raw_files = getattr(question_payload, "files", None)
+            files = list(raw_files) if isinstance(raw_files, (list, tuple)) else []
+            return text, files
+        if question_payload is None:
+            return "", []
+        return str(question_payload), []
+
     def _on_chat_submit(
         self,
         question,
@@ -1186,33 +1479,135 @@ class MeetingNotesApp:
         model,
         output_language=None,
         reasoning_effort=None,
+        meeting_versions=None,
+        active_generation_id=None,
+        chat_histories=None,
+        qa_budget_statuses=None,
     ):
-        """Handle a Q&A turn against the active session's MeetingContext."""
-        _reply, updated_history = self.pipeline_service.query_meeting_safe(
-            question,
+        """Handle a Q&A turn against the active Notes Version's MeetingContext."""
+        question_text, attachments = self._parse_chat_input_payload(question)
+        versions = [dict(v) for v in (meeting_versions or []) if isinstance(v, dict)]
+        histories = {
+            k: list(val)
+            for k, val in (chat_histories or {}).items()
+            if isinstance(val, list)
+        }
+        statuses = {k: str(val) for k, val in (qa_budget_statuses or {}).items()}
+
+        active_ctx = self._find_version_by_id(versions, active_generation_id)
+        if active_ctx is None and versions:
+            active_ctx = versions[-1]
+        if active_ctx is None:
+            active_ctx = meeting_context
+
+        active_id = (
+            active_ctx.get("generation_id")
+            if isinstance(active_ctx, dict)
+            else active_generation_id
+        ) or active_generation_id
+
+        result = self.pipeline_service.query_meeting_safe(
+            question_text,
             chat_history,
-            meeting_context,
+            active_ctx,
             base_url,
             api_key,
             model,
-            output_language=output_language,
+            output_language=None,
             reasoning_effort=reasoning_effort,
+            attachments=attachments,
         )
-        return updated_history, ""
+        _reply, updated_history = result
+
+        has_valid_ctx = PipelineService._is_valid_meeting_context(active_ctx)
+        if has_valid_ctx:
+            budget_report = getattr(result, "budget_report", None)
+            version_label = (
+                str(active_ctx.get("version_label") or "")
+                if isinstance(active_ctx, dict)
+                else ""
+            )
+            status_text = PipelineService.format_qa_budget_status(
+                budget_report,
+                version_label=version_label,
+            )
+        else:
+            status_text = ""
+
+        if active_id:
+            histories[str(active_id)] = list(updated_history)
+            if status_text:
+                statuses[str(active_id)] = status_text
+
+        starter_visible = bool(has_valid_ctx and not updated_history)
+        return (
+            updated_history,
+            {"text": "", "files": []},
+            histories,
+            statuses,
+            gr.update(value=status_text, visible=bool(status_text)),
+            gr.update(visible=starter_visible),
+        )
 
     @staticmethod
     def _on_starter_click(question: str) -> Any:
         """Prefill the question input with the selected starter prompt without sending."""
-        return gr.update(value=question)
+        return gr.update(value={"text": question, "files": []})
 
-    @staticmethod
-    def _on_clear_chat():
-        """Clear only the Q&A conversation history and question input."""
-        return [], ""
+    @classmethod
+    def _on_clear_chat(
+        cls,
+        active_generation_id=None,
+        meeting_versions=None,
+        chat_histories=None,
+        qa_budget_statuses=None,
+    ):
+        """Clear only the active Notes Version's Q&A conversation history and question input."""
+        versions = [dict(v) for v in (meeting_versions or []) if isinstance(v, dict)]
+        histories = {
+            k: list(val)
+            for k, val in (chat_histories or {}).items()
+            if isinstance(val, list)
+        }
+        statuses = {k: str(val) for k, val in (qa_budget_statuses or {}).items()}
+
+        active_ctx = cls._find_version_by_id(versions, active_generation_id)
+        if active_ctx is None and versions:
+            active_ctx = versions[-1]
+        resolved_id = (
+            active_ctx.get("generation_id")
+            if active_ctx is not None
+            else active_generation_id
+        )
+
+        if resolved_id:
+            histories[str(resolved_id)] = []
+            version_label = (
+                str(active_ctx.get("version_label") or "")
+                if active_ctx is not None
+                else ""
+            )
+            ready_status = PipelineService.format_qa_budget_status(
+                None,
+                version_label=version_label,
+            )
+            statuses[str(resolved_id)] = ready_status
+        else:
+            ready_status = ""
+
+        starter_visible = bool(active_ctx is not None or resolved_id)
+        return (
+            [],
+            {"text": "", "files": []},
+            histories,
+            statuses,
+            gr.update(value=ready_status, visible=bool(ready_status)),
+            gr.update(visible=starter_visible),
+        )
 
     @classmethod
     def _on_reset(cls):
-        """Reset all inputs, generated outputs, session MeetingContext, and Q&A history."""
+        """Reset all inputs, generated outputs, session MeetingContext, versions, and Q&A history."""
         state = reset_results_pane()
         return (
             None,
@@ -1225,8 +1620,14 @@ class MeetingNotesApp:
             gr.update(value="", visible=False),
             state.meeting_context,
             [],
-            "",
+            {"text": "", "files": []},
             *cls._adapt_results_updates(state),
+            [],
+            None,
+            {},
+            {},
+            gr.update(choices=[], value=None, visible=False),
+            gr.update(value="", visible=False),
         )
 
     @staticmethod
@@ -1598,6 +1999,14 @@ class MeetingNotesApp:
             self.meeting_context_state = meeting_context_state
             obsidian_export_state = gr.State(value=None)
             self.obsidian_export_state = obsidian_export_state
+            meeting_versions_state = gr.State(value=[])
+            self.meeting_versions_state = meeting_versions_state
+            active_generation_id_state = gr.State(value=None)
+            self.active_generation_id_state = active_generation_id_state
+            chat_histories_state = gr.State(value={})
+            self.chat_histories_state = chat_histories_state
+            qa_budget_statuses_state = gr.State(value={})
+            self.qa_budget_statuses_state = qa_budget_statuses_state
 
             is_configured = bool(self.defaults.api_key and self.defaults.api_key.strip())
             with gr.Row(elem_classes="title-row"):
@@ -1793,6 +2202,19 @@ class MeetingNotesApp:
                                     elem_classes=["screenshots-gallery"],
                                 )
                             with gr.TabItem("Meeting Chat", id="meeting-chat"):
+                                notes_version_selector = gr.Dropdown(
+                                    label="Meeting Notes version",
+                                    choices=[],
+                                    value=None,
+                                    visible=False,
+                                    interactive=True,
+                                    elem_classes=["notes-version-selector"],
+                                )
+                                qa_budget_status = gr.Markdown(
+                                    value="",
+                                    visible=False,
+                                    elem_classes=["qa-budget-status"],
+                                )
                                 chatbot = gr.Chatbot(
                                     label="Meeting Chat",
                                     height="48vh",
@@ -1814,10 +2236,13 @@ class MeetingNotesApp:
                                         )
                                         starter_buttons.append(btn)
                                 with gr.Row(elem_classes=["chat-input-row"]):
-                                    chat_input = gr.Textbox(
+                                    chat_input = gr.MultimodalTextbox(
                                         label="Question",
                                         placeholder="Ask a question about the meeting...",
                                         show_label=False,
+                                        file_types=["image"],
+                                        file_count="multiple",
+                                        submit_btn=False,
                                         scale=6,
                                         lines=2,
                                         max_lines=4,
@@ -1930,6 +2355,8 @@ class MeetingNotesApp:
             self.capture_hint = capture_hint
             self.chatbot = chatbot
             self.chat_input = chat_input
+            self.notes_version_selector = notes_version_selector
+            self.qa_budget_status = qa_budget_status
             self.starter_row = starter_row
             self.starter_buttons = starter_buttons
             self.send_btn = send_btn
@@ -2013,6 +2440,14 @@ class MeetingNotesApp:
                     language_dd,
                     transcript_input,
                     reasoning_effort_input,
+                    meeting_versions_state,
+                    active_generation_id_state,
+                    chat_histories_state,
+                    qa_budget_statuses_state,
+                    screenshots_gallery,
+                    notes_text,
+                    html_notes,
+                    download_btn,
                 ],
                 outputs=[
                     screenshots_gallery,
@@ -2027,6 +2462,12 @@ class MeetingNotesApp:
                     error_banner,
                     starter_row,
                     stage_progress_html,
+                    meeting_versions_state,
+                    active_generation_id_state,
+                    chat_histories_state,
+                    qa_budget_statuses_state,
+                    notes_version_selector,
+                    qa_budget_status,
                 ],
             ).then(
                 self._on_obsidian_after_generate,
@@ -2053,6 +2494,24 @@ class MeetingNotesApp:
                 show_progress="hidden",
             )
 
+            notes_version_selector.input(
+                self._on_version_select,
+                inputs=[
+                    notes_version_selector,
+                    meeting_versions_state,
+                    chat_histories_state,
+                    qa_budget_statuses_state,
+                ],
+                outputs=[
+                    active_generation_id_state,
+                    meeting_context_state,
+                    chatbot,
+                    qa_budget_status,
+                    starter_row,
+                ],
+                show_progress="hidden",
+            )
+
             chat_inputs = [
                 chat_input,
                 chatbot,
@@ -2062,21 +2521,45 @@ class MeetingNotesApp:
                 model_input,
                 language_dd,
                 reasoning_effort_input,
+                meeting_versions_state,
+                active_generation_id_state,
+                chat_histories_state,
+                qa_budget_statuses_state,
+            ]
+            chat_outputs = [
+                chatbot,
+                chat_input,
+                chat_histories_state,
+                qa_budget_statuses_state,
+                qa_budget_status,
+                starter_row,
             ]
             send_btn.click(
                 self._on_chat_submit,
                 inputs=chat_inputs,
-                outputs=[chatbot, chat_input],
+                outputs=chat_outputs,
             )
             chat_input.submit(
                 self._on_chat_submit,
                 inputs=chat_inputs,
-                outputs=[chatbot, chat_input],
+                outputs=chat_outputs,
             )
             clear_chat_btn.click(
                 self._on_clear_chat,
-                inputs=[],
-                outputs=[chatbot, chat_input],
+                inputs=[
+                    active_generation_id_state,
+                    meeting_versions_state,
+                    chat_histories_state,
+                    qa_budget_statuses_state,
+                ],
+                outputs=[
+                    chatbot,
+                    chat_input,
+                    chat_histories_state,
+                    qa_budget_statuses_state,
+                    qa_budget_status,
+                    starter_row,
+                ],
             )
 
             obsidian_browse_btn.click(
@@ -2170,6 +2653,12 @@ class MeetingNotesApp:
                     error_banner,
                     starter_row,
                     stage_progress_html,
+                    meeting_versions_state,
+                    active_generation_id_state,
+                    chat_histories_state,
+                    qa_budget_statuses_state,
+                    notes_version_selector,
+                    qa_budget_status,
                 ],
             ).then(
                 self._on_reset_controls,
