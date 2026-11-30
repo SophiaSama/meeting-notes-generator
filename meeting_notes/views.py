@@ -341,6 +341,37 @@ def fail_generation(error_text: str) -> ResultsPaneState:
     )
 
 
+def fail_regeneration_preserving_results(
+    error_text: str,
+    *,
+    previous_thumbnails: list[Any],
+    previous_notes_text: str,
+    previous_html_notes: str,
+    previous_out_path: str | None,
+    previous_meeting_context: Any,
+    starter_visible: bool = True,
+) -> ResultsPaneState:
+    """Show an error banner while preserving prior Meeting Notes and active context on failed regeneration."""
+    cause, fix = classify_error(error_text)
+    preserved_thumbnails = list(previous_thumbnails or [])
+    return ResultsPaneState(
+        phase="error",
+        thumbnails=preserved_thumbnails,
+        notes_text=previous_notes_text,
+        html_notes=previous_html_notes,
+        out_path=previous_out_path,
+        meeting_context=previous_meeting_context,
+        empty_visible=False,
+        results_visible=True,
+        error_html=render_error_banner(cause, fix),
+        error_visible=True,
+        starter_visible=starter_visible,
+        stage_html="",
+        stage_visible=False,
+        screenshots_visible=bool(preserved_thumbnails),
+    )
+
+
 def reset_results_pane() -> ResultsPaneState:
     """Restore the Results Pane to its initial empty state."""
     return ResultsPaneState(

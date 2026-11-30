@@ -54,6 +54,24 @@ class TestGradioUITerminology:
         assert app.chatbot.label == "Meeting Chat"
         assert "Meeting Notes" in app.chatbot.placeholder
         assert app.chat_input.placeholder == "Ask a question about the meeting..."
+        assert app.notes_version_selector.label == "Meeting Notes version"
+
+        new_ui_labels = [
+            app.notes_version_selector.label,
+            app.chat_input.label,
+            app.chat_input.placeholder,
+            app.chatbot.label,
+            app.chatbot.placeholder,
+            app.send_btn.value,
+            app.clear_chat_btn.value,
+        ]
+        avoided_terms = ("minutes", "video", "frame", "chatbot")
+        for label in new_ui_labels:
+            lowered = str(label or "").lower()
+            for term in avoided_terms:
+                assert term not in lowered, (
+                    f"Avoided GLOSSARY.md term {term!r} found in UI label {label!r}"
+                )
 
 
 class TestViewsHelpersTerminology:

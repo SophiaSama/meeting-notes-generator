@@ -29,7 +29,7 @@ from PIL import Image
 
 from meeting_notes.bootstrap import ProxyDefaults
 from meeting_notes.notes import NotesService
-from meeting_notes.pipeline import MeetingContext, PipelineService
+from meeting_notes.pipeline import PipelineService
 from meeting_notes.ui import CSS, THEME, THEME_HEAD_HTML, MeetingNotesApp
 from meeting_notes.video import VideoService
 from tests.conftest import FakeLLMService
@@ -221,13 +221,19 @@ class _ThemeTestPipelineService(PipelineService):
             (self._screenshot_paths[0], "Screenshot 1 (0:40)"),
             (self._screenshot_paths[1], "Screenshot 2 (1:20)"),
         ]
-        ctx = MeetingContext(
+        ctx = PipelineService.build_meeting_context(
+            info={
+                "filename": "sample_meeting.mp4" if video_file else "transcript.txt",
+                "duration_str": "2:00",
+                "resolution": "1280x720",
+            },
             markdown_notes=notes_md,
             transcript_evidence="[Chunk 1]\nAlice: Let us verify both themes.\n",
-            meeting_title="Theme Verification Sync",
-            source_type="video" if video_file else "transcript",
-            model=model or "test-theme-model",
+            transcript_source_label="video" if video_file else "transcript",
+            frames=[],
             output_language=output_language or "English",
+            notes_style=notes_style or "Executive Summary",
+            model=model or "test-theme-model",
         )
         if return_context:
             return thumbnails, notes_md, html_notes, self._html_export_path, ctx
@@ -536,8 +542,17 @@ def test_theme_visual_styling_populated_results(
                 f"Screenshots gallery should not render a bright white box in dark mode, got {gallery_bg}"
             )
 
-        # 3. Meeting Chat tab: verify starter question chips are visible and contrasted
+        # 3. Meeting Chat tab: verify version selector, budget status, and starter chips are visible and contrasted
         page.get_by_role("tab", name="Meeting Chat").click()
+        version_selector = page.locator(".notes-version-selector")
+        version_selector.wait_for(state="visible", timeout=5_000)
+        budget_status = page.locator(".prose.qa-budget-status p")
+        budget_status.wait_for(state="visible", timeout=5_000)
+        budget_fg = _computed_style(page, ".prose.qa-budget-status p", "color")
+        if theme_name == "dark":
+            assert _luminance(budget_fg) > 0.65, f"Expected light budget status text, got {budget_fg}"
+        else:
+            assert _luminance(budget_fg) < 0.35, f"Expected dark budget status text, got {budget_fg}"
         starter_chip = page.locator(".chat-starter-btn").first
         starter_chip.wait_for(state="visible", timeout=5_000)
         chip_bg = _effective_bg(page, ".chat-starter-btn")

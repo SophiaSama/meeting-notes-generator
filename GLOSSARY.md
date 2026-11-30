@@ -35,3 +35,11 @@ _Avoid_: Chatbot, Q&A bot
 **Provider**:
 The configured LLM service (endpoint, key, model, reasoning effort) used to produce Meeting Notes and answer in Meeting Chat.
 _Avoid_: Backend, LLM settings
+
+**Notes Version**:
+A generated snapshot of Meeting Notes for one meeting with its own isolated Meeting Chat session.
+_Avoid_: snapshot, revision
+
+**Chat Attachment**:
+A user-supplied image attached to a Meeting Chat question, distinct from a Recording's Screenshot.
+_Avoid_: upload, chat screenshot

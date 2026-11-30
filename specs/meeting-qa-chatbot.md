@@ -1,101 +1,108 @@
-# Meeting Q&A Chatbot Specification
+# Meeting Chat Specification
 
 ## Problem Statement
 
-After generating structured meeting notes from a recording or transcript, users often have follow-up questions that the static summary does not directly answer—such as specific details mentioned in passing during the discussion, exact wording or numbers from a captured slide screenshot, clarification on who raised a concern, or ad-hoc reformulations of action items. Currently, once the meeting notes are generated, the interaction ends: users must manually read through raw transcript artifacts or re-watch the video to answer follow-up questions about the meeting.
+After generating structured **Meeting Notes** from a **Recording** or **Transcript**, users often have follow-up questions that the static summary does not directly answer—such as specific details mentioned in passing during the discussion, exact wording or numbers from a captured **Screenshot**, clarification on who raised a concern, or ad-hoc reformulations of action items. In addition, users frequently regenerate **Meeting Notes** in another **Notes Style** or **Output Language**, attach visual **Chat Attachments** (such as annotated screenshots) to clarify questions, and ask detailed follow-up questions on long meetings where naive byte-based truncation would cut primary **Transcript** evidence before derived **Meeting Notes**.
 
 ## Solution
 
-Provide an interactive **Meeting Q&A Chatbot** directly inside the application once meeting notes generation completes. After a run produces structured meeting notes, the application retains the session's meeting context (generated meeting minutes, full or condensed transcript evidence, and frame OCR/timestamp metadata) and enables a multi-turn chat interface. Users can ask free-form questions about anything covered in the meeting and receive grounded answers using the same OpenAI-compatible LLM provider configuration and reasoning effort settings already configured in the UI. Resetting the session or generating notes for a new recording clears the prior chat history and binds the chatbot to the new meeting context.
+Provide an interactive, isolated, multimodal **Meeting Chat** directly inside **Meeting Notes Helper** once **Meeting Notes** generation completes:
+
+1. **Decoupled per-turn token budget with value-ordered eviction:** **Meeting Chat** enforces its own context-window token budget independent of notes generation's byte and character limits, reserving output and reasoning tokens (clamped `<= 50%` of the usable window) and evicting lower-value derived/historical context (**Chat Attachments** in older turns -> oldest turns -> generated **Meeting Notes** -> **Screenshot** OCR hints -> **Transcript** evidence) while surfacing budget and digest status in both the **Meeting Chat** header (`qa_budget_status`) and inline replies.
+2. **Multimodal Chat Attachments:** Users can attach up to `LLM_QA_MAX_IMAGES_PER_TURN` (`4`) **Chat Attachments** per turn via `gr.MultimodalTextbox`, with image tokens counted against the per-turn budget.
+3. **Same-meeting Notes Versions with parallel chat sessions:** Regenerating **Meeting Notes** for the same **Recording** or **Transcript** (matching content SHA-256 `source_signature`) appends a new **Notes Version** with a monotonic `version_number` (`v1`, `v2`, `v3`, `v4`, ...) up to `LLM_QA_MAX_NOTE_VERSIONS` (default `3`), starts a fresh isolated **Meeting Chat** session keyed by `generation_id`, and keeps the **Meeting Notes** tab pinned to the latest successful generation while **Meeting Chat** switches versions.
 
 ## User Stories
 
-1. As a meeting participant, I want a chat interface to become available after meeting notes are generated, so that I can immediately ask follow-up questions about the meeting without leaving the app.
-2. As a meeting participant, I want the chatbot to be disabled or visually indicate when no meeting notes have been generated yet, so that I know I must generate notes before querying meeting content.
-3. As a meeting participant, I want my questions to be answered using both the generated meeting minutes and the underlying transcript (or condensed transcript digest for long recordings), so that the chatbot can recall granular details that were summarized away in the high-level notes.
-4. As a meeting participant who uploaded a video recording, I want the chatbot to have access to captured screenshot timestamps and extracted OCR text hints, so that I can ask about visual content shown on slides or shared screens during the meeting.
-5. As a meeting participant, I want to ask multi-turn follow-up questions where the chatbot remembers earlier turns in the conversation, so that I can drill down on a topic naturally (e.g., "What did Bob say about the timeline?" followed by "Did anyone push back on that?").
-6. As a meeting participant, I want the chatbot to cite or reference relevant timestamps, speakers, or screenshot numbers when that evidence is present in the transcript or OCR metadata, so that I can verify the answer against the meeting artifacts.
-7. As a meeting participant, I want the chatbot to explicitly state when a question cannot be answered from the meeting content rather than hallucinating facts, so that I can trust the accuracy of its responses.
-8. As a user configuring LLM settings, I want the chatbot to reuse the active LLM Provider Settings (Base URL, API Key, Model, and Reasoning Effort) from the application header, so that I do not have to configure credentials twice.
-9. As a user experimenting with models, I want the ability to change the Model or Reasoning Effort dropdown between chat turns and have subsequent chat queries use the updated settings immediately, so that I can switch to a stronger reasoning model for complex questions.
-10. As a user working with reasoning-capable models (such as Kimi, o1/o3/o4, or DeepSeek reasoners), I want the chatbot to display only the final visible answer and strip or suppress internal chain-of-thought reasoning, so that chat replies remain clean and readable.
-11. As a user working with reasoning models that may hit token limits during thinking, I want the chatbot query pipeline to apply automatic output-limit retry and recovery behavior, so that chat turns do not fail silently with empty responses.
-12. As a meeting participant, I want a "Clear Chat" action that resets only the conversation history while keeping the generated meeting notes and meeting context intact, so that I can start a fresh line of questioning on the same meeting.
-13. As a meeting participant, I want clicking the global "Reset" button or running "Generate Meeting Notes" on a new upload to clear the previous chat history and update the active meeting context, so that answers from an old meeting never bleed into a new one.
-14. As a multilingual user, I want the chatbot to default to the selected Output Language (or respond in the language of my question when appropriate), so that follow-up Q&A matches my language preference.
-15. As a user, I want friendly, inline error feedback if an LLM connection error or invalid input occurs during a chat turn, so that a failed turn does not crash the session or lose my generated notes.
+1. As a meeting participant, I want **Meeting Chat** to become available after **Meeting Notes** are generated, so that I can immediately ask follow-up questions about the meeting without leaving the app.
+2. As a meeting participant, I want **Meeting Chat** to indicate clearly when no **Meeting Notes** have been generated yet, so that I know I must generate notes before querying meeting content.
+3. As a meeting participant, I want my questions to be answered using both the generated **Meeting Notes** and the underlying **Transcript** (or condensed **Transcript** digest for long **Recordings**), with primary **Transcript** and **Screenshot** evidence prioritized over derived **Meeting Notes** when the token budget is tight.
+4. As a meeting participant who supplied a **Recording**, I want **Meeting Chat** to have access to captured **Screenshot** timestamps and extracted OCR text hints, so that I can ask about visual content shown during the meeting.
+5. As a meeting participant, I want to include up to `4` **Chat Attachments** (e.g., an annotated screenshot) with or without text in a **Meeting Chat** turn, so that I can ask visual follow-up questions.
+6. As a meeting participant, I want to ask multi-turn follow-up questions where **Meeting Chat** remembers earlier turns in the active **Notes Version**'s conversation, so that I can drill down on a topic naturally.
+7. As a meeting participant, I want **Meeting Chat** to cite or reference relevant timestamps, speakers, or **Screenshot** numbers when that evidence is present in the **Transcript** or OCR metadata, so that I can verify answers against meeting artifacts.
+8. As a meeting participant, I want **Meeting Chat** to explicitly state when a question cannot be answered from the meeting content rather than fabricating facts.
+9. As a user configuring **Provider** settings, I want **Meeting Chat** to reuse the active **Provider Settings** (Base URL, API Key, Model, and Reasoning Effort) from the application header, and apply changes to Model or Reasoning Effort on subsequent turns.
+10. As a user working with reasoning-capable models (such as Kimi, o1/o3/o4, or DeepSeek reasoners), I want **Meeting Chat** to display only the final visible answer without internal chain-of-thought and recover transparently from output-limit errors.
+11. As a meeting participant regenerating **Meeting Notes** for the same **Recording** or **Transcript**, I want a **Notes Version** selector in **Meeting Chat** so I can switch between recent **Notes Versions** and restore each version's isolated conversation while the **Meeting Notes** tab stays on the latest generation.
+12. As a meeting participant, I want a failed same-source regeneration to preserve my existing **Notes Versions** and **Meeting Chat** sessions while displaying an error banner, whereas a failed run on a new source clears prior state.
+13. As a meeting participant, I want a "Clear Chat" action that resets only the active **Notes Version**'s conversation and budget status, and a global "Reset" button (or generating **Meeting Notes** for a new **Recording** or **Transcript**) that clears all **Notes Versions** and chat sessions.
+14. As a multilingual user, I want **Meeting Chat** to use the selected **Notes Version**'s `output_language` by default (or respond in the language of my question when appropriate).
+15. As a user, I want friendly, inline error feedback if a **Provider** connection error, unsupported-vision rejection, or invalid input occurs during a turn without losing my generated **Meeting Notes**.
 
 ## Implementation Decisions
 
 ### Deep Module & Seam Placement
-- **Extend `PipelineService` as the single primary deep module**: Rather than introducing a shallow standalone chat coordinator that duplicates prompt budgeting, token-limit recovery, reasoning-effort context management, and transcript condensation logic, `PipelineService` will own meeting Q&A context assembly and question answering.
-- **Session Context Payload (`MeetingContext`)**:
-  - When `PipelineService.run_pipeline` (and `run_pipeline_safe`) completes a run, it will construct and return (or store in per-session Gradio `gr.State`) a structured meeting context dictionary/dataclass containing:
-    - `info`: recording/transcript metadata (`filename`, `duration_str`, `resolution`).
-    - `markdown_notes`: the generated meeting minutes markdown body.
-    - `transcript_evidence`: the full transcript text (or the map-reduce condensed transcript digest if the raw transcript exceeded the map-reduce trigger threshold, plus a fallback slice of raw transcript if within budget).
-    - `transcript_source_label`: whether the evidence is the full transcript or a condensed digest.
-    - `frames_metadata`: a lightweight, serializable list of frame summaries (`index`, `time_str`, `ocr_text`, `ocr_keywords`) without carrying raw PIL images or multi-megabyte base64 blobs in chat state.
-    - `output_language`: the language selected during note generation.
-    - `notes_style`: the style selected during note generation.
+- **Extend `PipelineService` as the single primary deep module**: `PipelineService` owns meeting Q&A context construction, token-budget accounting, value-ordered eviction, image normalization/encoding, and question answering.
+- **Versioned Session Context Payload (`MeetingContext`)**:
+  - When `PipelineService.run_pipeline` (and `run_pipeline_safe`) completes a run, it constructs a JSON-serializable `MeetingContext` containing:
+    - `info`: **Recording**/**Transcript** metadata (`filename`, `duration`, `duration_str`, `size_mb`, `resolution`).
+    - `markdown_notes`: the generated **Meeting Notes** markdown body.
+    - `transcript_evidence`: the full **Transcript** text (or condensed **Transcript** digest when the raw **Transcript** exceeded the map-reduce trigger threshold).
+    - `transcript_source_label`: whether the evidence is the full **Transcript** or a condensed digest.
+    - `frames_metadata`: lightweight, serializable **Screenshot** summaries (`index`, `time_str`, `ocr_text`, `ocr_keywords`) without raw PIL images or base64 blobs.
+    - `output_language` and `notes_style`: settings selected during generation.
+    - `model`: the **Provider** model used for generation.
+    - `generation_id`: UUID string identifying this **Notes Version**.
+    - `version_number`: monotonic `int` (`1`, `2`, `3`, `4`, ... never renumbered after eviction).
+    - `created_at`: local `HH:MM:SS` timestamp string.
+    - `version_label`: `v{N} · {Notes Style} · {Output Language} · {model} · {created_at}`.
+    - `source_signature`: content SHA-256 hex digest of the effective source (matching `_run_pipeline_impl` precedence where `video_file` bytes take precedence over `transcript_file` contents).
+    - `is_condensed_digest`: `bool` indicating whether `transcript_evidence` is a condensed digest.
 
-### Module Interfaces to Modify
+### Module Interfaces
 - **`PipelineService`**:
-  - Update `run_pipeline` / `run_pipeline_safe` to also produce the structured meeting context state (or provide a backward-compatible return signature / state helper so existing callers continue to work cleanly while the UI captures the session context).
-  - Add `query_meeting(question, chat_history, meeting_context, base_url, api_key, model, output_language=None, reasoning_effort=None)` (and a UI-safe wrapper `query_meeting_safe`):
-    - Validates that `meeting_context` is present and non-empty (raises a user-facing error or returns a polite prompt if notes have not been generated yet).
-    - Validates that `question` is non-empty and that `base_url` and `model` are provided.
-    - Enters `self.llm_service.reasoning_effort(reasoning_effort)` context manager so per-call reasoning effort is respected and isolated across concurrent Gradio sessions via `ContextVar`.
-    - Builds a grounded system prompt instructing the model to act as a meeting Q&A assistant, prioritize the provided meeting transcript, OCR hints, and generated minutes, cite timestamps/speakers/screenshots where applicable, avoid fabricating unmentioned facts, and emit only the final answer without chain-of-thought.
-    - Assembles the OpenAI-compatible `messages` array combining:
-      1. Grounding context message (meeting metadata, generated minutes, frame OCR/timestamp index, and bounded transcript evidence sized to stay within `CHAT_REQUEST_SAFETY_RATIO` of the request byte budget).
-      2. Prior conversation turns from `chat_history` (normalized to `{"role": "user" | "assistant", "content": ...}` pairs, trimming oldest turns if the cumulative payload approaches the request budget).
-      3. The current user `question`.
-    - Calls `_call_llm_with_length_retry` with stage `"meeting_qa"` so reasoning models get appropriate `max_tokens` budgets and automatic length-limit retry/fallback recovery.
-    - Returns the assistant reply string (and updated chat history for the Gradio Chatbot adapter).
-- **`MeetingNotesApp` (Gradio UI Adapter)**:
-  - Add a `gr.State(value=None)` component to hold the active session's `meeting_context` in browser-session-isolated state (avoiding process-global mutable state across concurrent users).
-  - Add a **"Chat with Meeting"** tab (next to "Markdown Notes", "HTML Preview", and "Download") or a dedicated Q&A panel directly below/beside the notes tabs:
-    - `gr.Chatbot` component displaying the conversation history for the current meeting.
-    - `gr.Textbox` input for the user's question (with Enter-to-submit and a "Send" `gr.Button`).
-    - "Clear Chat" `gr.Button` to reset the conversation history without clearing the generated notes or `meeting_context`.
-  - Wire `generate_btn.click` to populate the `meeting_context` state and reset the chatbot history when new notes are generated.
-  - Wire `reset_btn.click` to clear the `meeting_context` state, chatbot history, and question input alongside existing outputs.
+  - Configuration accessors: `LLM_QA_CONTEXT_WINDOW_TOKENS` (default `128000`, min `512`), `LLM_QA_SAFETY_RATIO` (default `0.90`, clamped `0.1..1.0`), `LLM_QA_IMAGE_TOKENS_DEFAULT` (default `1024`, min `64`), `max_note_versions()` via `LLM_QA_MAX_NOTE_VERSIONS` (default `3`, min `1`), and `LLM_QA_MAX_IMAGES_PER_TURN` (default `4`, min `1`).
+  - `compute_source_signature(video_file=None, transcript_file=None, transcript_text=None)`: returns deterministic SHA-256 hex digest of the effective source (`""` if none readable).
+  - `QABudgetReport` (frozen dataclass) and `QAReplyResult(tuple)` carrying `(reply, updated_history)` plus `.budget_report`.
+  - `format_qa_budget_status(report, version_label="")`: formats canonical status text for the **Meeting Chat** header (`qa_budget_status`).
+  - `query_meeting(question, chat_history, meeting_context, base_url, api_key, model, output_language=None, reasoning_effort=None, attachments=None)` and `query_meeting_safe(...)`:
+    - Validates `meeting_context`, `base_url`, `model`, and ensures either `question` or `attachments` is non-empty.
+    - Normalizes up to `4` **Chat Attachments** per turn (max `1568px` longest side, JPEG quality `82`), storing Gradio file-path items (`{"path": ...}`) in `updated_history` while encoding base64 `image_url` payloads on demand for **Provider** calls.
+    - Enters `self.llm_service.reasoning_effort(reasoning_effort)` and reserves completion/reasoning tokens clamped `<= 50%` of `usable_window`.
+    - Assembles messages using deterministic UTF-8 + `PIL.Image` tile token estimation and value-ordered eviction, omitting empty **Meeting Notes** sections when trimmed to `0` and appending inline notices only when `budget_limit_reached` or `is_condensed_digest` is true.
+    - Calls `_call_llm_with_length_retry` with stage `"meeting_qa"` and handles vision-unsupported **Provider** errors (actionable error on new attachments; automatic retry stripping prior-turn images when switching mid-session to a text-only model without new attachments).
+- **`MeetingNotesApp` (`meeting_notes/ui.py` & `meeting_notes/views.py` / Gradio `6.15.2` contract)**:
+  - Browser-session-isolated `gr.State` components: `meeting_versions_state`, `active_generation_id_state`, `chat_histories_state`, and `qa_budget_statuses_state` (tracking `qa_budget_status` per `generation_id`), with `meeting_context_state` kept synced to the active **Notes Version** for compatibility.
+  - Inside the **Meeting Chat** tab:
+    - `notes_version_selector` (`gr.Dropdown`, `label="Meeting Notes version"`, wired with `.input(...)`, hidden until at least one **Notes Version** exists).
+    - `qa_budget_status` (`gr.Markdown` header status line styled with `var(--body-text-color)` for Light/Dark theme contrast).
+    - `starter_row` (hidden when the active **Notes Version**'s chat session has messages, visible when empty).
+    - `chatbot` (`gr.Chatbot`, `label="Meeting Chat"`), storing Gradio file-path items (`{"path": ...}`), never OpenAI `image_url` blocks directly.
+    - `chat_input` (`gr.MultimodalTextbox(file_count="multiple", submit_btn=False, file_types=["image"], placeholder="Ask a question about the meeting...")`), plus "Send" and "Clear Chat" buttons.
+  - On **Meeting Notes** generation:
+    - Same `source_signature` appends a new **Notes Version** with monotonic `version_number` (`v2`, `v3`, `v4`, ...), evicts the oldest version beyond `max_note_versions()`, starts a fresh empty chat session, pins the **Meeting Notes** tab to the latest generation, and selects the new version in **Meeting Chat**.
+    - Different `source_signature` clears prior versions and starts at `v1`.
+    - Failed same-source regeneration preserves existing versions via `views.fail_regeneration_preserving_results(...)` and displays an error banner; failed new-source runs clear prior versions via `views.fail_generation(...)`.
+  - On `notes_version_selector.input`: switches `active_generation_id`, restores that version's `chat_history` and `qa_budget_status`, updates `starter_row` visibility, uses the selected **Notes Version**'s `output_language` in **Meeting Chat**, and leaves the **Meeting Notes** tab untouched.
 
 ### Architectural & Prompt Budgeting Decisions
-- **Text-Grounded Follow-up Queries (No Repeated Base64 Image Re-Uploads)**:
-  - During note generation, screenshots are already processed via OCR (`_enrich_frames_with_document_model_ocr` / local OCR fallback) and integrated into the minutes. Re-sending megabytes of base64 JPEG payloads on every chat turn would add high latency and quickly exhaust request size budgets. Therefore, chat turns ground on the generated minutes, the transcript/digest, and the per-frame timestamp + OCR text summaries.
+- **Text-Grounded Screenshots + On-Demand Chat Attachment Encoding**:
+  - Captured **Screenshots** from a **Recording** remain indexed by timestamp and OCR text/keywords rather than re-sending all captured **Screenshots** as raw images on every turn.
+  - User-supplied **Chat Attachments** are stored as Gradio file-path items (`{"path": ...}`) in chat history and converted to base64 `image_url` payloads only on demand when calling the **Provider**, preventing session-state bloat.
 - **Session Isolation**:
-  - Neither `PipelineService` nor `MeetingNotesApp` will store the active meeting's notes or chat history on `self`. All meeting context and chat history flow through `gr.State` and explicit method parameters on `PipelineService`, preserving concurrency safety and pure functional testability.
+  - Neither `PipelineService` nor `MeetingNotesApp` stores active meeting state on `self`; all versioned contexts, histories, and budget statuses flow through `gr.State` and explicit parameters.
 
 ## Testing Decisions
 
-### What Makes a Good Test
-- Tests must exercise external behavior at the `PipelineService` interface seam, asserting on returned answers, updated conversation history, grounding payload contents sent to the LLM adapter, and error handling—never testing private helper methods or internal prompt formatting functions in isolation.
-
 ### Seams & Modules to Test
-- **Primary Seam**: `PipelineService` (`query_meeting` / `query_meeting_safe` following `run_pipeline`), using the existing `FakeLLMService` and `FakeVideoService` test adapters at the network/ffmpeg boundary.
-- **Scenarios to Cover at the Seam**:
-  1. **End-to-end Generate-then-Query Flow**: Run `pipeline.run_pipeline` on a synthetic video or transcript to obtain the meeting context, then invoke `pipeline.query_meeting` with a user question and verify that the LLM receives the generated minutes, transcript text, and screenshot OCR/timestamp hints, and returns the assistant answer.
-  2. **Multi-Turn Conversation History**: Pass prior user/assistant turns into `query_meeting` and verify that conversation history is preserved in order in the messages sent to `LLMService.call_llm` and appended in the returned history.
-  3. **Missing Context Guardrail**: Calling `query_meeting` before notes are generated (`meeting_context=None` or empty) returns a clear user-facing message or raises `gr.Error` without invoking `LLMService.call_llm`.
-  4. **Empty Question Guardrail**: Submitting a blank/whitespace question does not invoke `LLMService.call_llm` and leaves existing chat history intact.
-  5. **Reasoning Effort & Output-Limit Recovery**: Passing `reasoning_effort` propagates through `LLMService.reasoning_effort` context, and if a reasoning model hits `LLMOutputLimitError` on the first chat attempt, `_call_llm_with_length_retry` recovers transparently.
-  6. **Session Reset & Context Replacement**: Running `run_pipeline` a second time replaces the meeting context so subsequent `query_meeting` calls only include the new meeting's transcript and notes.
-
-### Prior Art in Codebase
-- End-to-end pipeline tests in `tests/test_e2e_pipeline.py` using `FakeLLMService`, `FakeVideoService`, `isolated_cwd`, and `synthetic_video` fixtures defined in `tests/conftest.py`.
-- Reasoning effort and output-limit retry tests in `tests/test_llm_reasoning_control.py` and `tests/test_llm_service.py`.
+- **Primary Seams**: `PipelineService` (`run_pipeline`, `query_meeting`, `query_meeting_safe`, `compute_source_signature`, `max_note_versions`, `format_qa_budget_status`, `build_meeting_context`), `views` (`fail_regeneration_preserving_results`, `fail_generation`), and `MeetingNotesApp` UI handlers in `tests/test_meeting_qa_chatbot.py`, `tests/test_meeting_qa_lifecycle.py`, `tests/test_meeting_qa_resilience.py`, `tests/test_ui_handlers.py`, `tests/test_views.py`, `tests/test_terminology.py`, `tests/test_m4_empirical_challenge.py`, and `tests/test_theme_e2e.py` (including Light/Dark visibility and contrast checks for `.notes-version-selector` and `.qa-budget-status`).
+- **Scenarios to Cover**:
+  1. **End-to-end Generate-then-Query Flow**: Video and **Transcript**-only runs populate versioned `MeetingContext` (`generation_id`, `version_number`, `source_signature`, `model`, `version_label`) and ground `query_meeting` answers.
+  2. **Decoupled Token Budget & Value-Ordered Eviction**: Tight `LLM_QA_CONTEXT_WINDOW_TOKENS` trims older turns and **Meeting Notes** before **Screenshot** OCR and **Transcript**, clamps `reserved_completion <= 50%` of usable window, and emits `QABudgetReport` + inline notices.
+  3. **Multimodal Chat Attachments**: Up to `4` **Chat Attachments** per turn (including image-only turns), normalized to max `1568px` JPEG quality `82`, Gradio file-path history items, older-turn image eviction, and vision-unsupported **Provider** handling.
+  4. **Same-Meeting Notes Version Isolation**: Monotonic `version_number`, cap eviction, `.input()` version switching without altering the **Meeting Notes** tab, selected **Notes Version** `output_language` precedence, `starter_row` visibility, per-`generation_id` `qa_budget_status`, and failed same-source regeneration preservation.
+  5. **Guardrails & Recovery**: Missing context, blank query without attachments, `reasoning_effort` propagation, and output-limit retry/fallback recovery.
 
 ## Out of Scope
 
-- Cross-meeting search or querying across multiple historical `.minutes.md` files simultaneously (each chat session is scoped to the currently generated meeting).
-- Persistent database storage of chat logs across browser reloads or server restarts.
-- Vector database / embedding index (RAG) infrastructure—grounding uses the session's structured minutes, frame OCR index, and full/condensed transcript directly within the model's context budget.
-- Re-sending raw base64 video frames on every chat turn (visual context is represented via the generated minutes and per-frame OCR + timestamp metadata).
-- Voice/audio input for the chatbot.
+- Cross-meeting search or querying across multiple historical `.minutes.md` files simultaneously.
+- Persistent database storage of chat logs or **Notes Versions** across browser reloads or server restarts.
+- Vector database / embedding index (RAG) infrastructure.
+- Re-sending raw base64 **Recording** **Screenshots** on every **Meeting Chat** turn.
+- Voice/audio input for **Meeting Chat**.
 
 ## Further Notes
 
-- Follow the repository's existing Kimi / reasoning model handling conventions documented in `docs/kimi-reasoning-response-handling.md` so that `reasoning_content` is never leaked into visible chatbot bubbles.
+- Follow the repository's existing Kimi / reasoning model handling conventions documented in [docs/kimi-reasoning-response-handling.md](../docs/kimi-reasoning-response-handling.md) so that `reasoning_content` is never leaked into visible **Meeting Chat** bubbles.
+- Related architecture and domain docs: [GLOSSARY.md](../GLOSSARY.md), [Isolated, Token-Budgeted, Multimodal Meeting Chat Design](../docs/designs/isolated-multimodal-meeting-chat.md), and [ADR-0001](../docs/adr/0001-isolated-versioned-meeting-chat.md).

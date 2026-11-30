@@ -16,7 +16,7 @@ It also provides a first-class **Model Context Protocol (MCP)** server, enabling
 
 - **Multimodal Recording & Transcript Input**: Process Recording files (`.mp4`, `.mkv`, `.webm`, etc.) with automatic Screenshot and audio extraction, or supply pre-existing Transcripts (`.txt`, `.md`, `.rtf`) to skip Recording processing.
 - **Native Gemini & OpenAI-Compatible Audio Transcription**: Supports native Google GenAI audio transcription (`gemini-3.5-transcribe` via `google-genai` with speaker diarization and timestamps) alongside OpenAI-compatible `/audio/transcriptions` endpoints (e.g. OpenAI, Groq Whisper), with upfront configuration and audio-track validation.
-- **Grounded Meeting Chat**: Ask multi-turn follow-up questions in the **Meeting Chat** tab after generating Meeting Notes. Answers are grounded in the generated Meeting Notes, full or condensed Transcript evidence, and per-Screenshot OCR + timestamp metadata, with session isolation, dynamic model/reasoning-effort switching between turns, and one-click chat reset.
+- **Isolated, Token-Budgeted, Multimodal Meeting Chat**: Ask multi-turn follow-up questions in the **Meeting Chat** tab after generating Meeting Notes. **Meeting Chat** enforces its own per-turn context-window token budget (accounting for input, Screenshot OCR, **Chat Attachments**, output, and reasoning tokens) with value-ordered eviction that drops generated Meeting Notes before Transcript or Screenshot evidence, supports up to 4 user-attached images per turn, and isolates parallel chat sessions per same-meeting **Notes Version**.
 - **Visual Context & Screenshot Sampling**: Samples high-value presentation Screenshots from Recordings, performs concurrent OCR text extraction, and embeds Screenshots alongside relevant discussion sections in the rendered Meeting Notes.
 - **Parallel Visual & Audio Extraction**: Executes Screenshot extraction (+ OCR) and audio chunk transcription concurrently, with multi-threaded chunk slicing/transcription (`LLM_TRANSCRIBE_MAX_WORKERS`) and Screenshot OCR (`LLM_OCR_MAX_WORKERS`).
 - **Overlap-Aware Audio Chunking**: Splits long audio recordings into overlapping segments with boundary deduplication, eliminating cutoff sentences at chunk edges.
@@ -24,7 +24,7 @@ It also provides a first-class **Model Context Protocol (MCP)** server, enabling
 - **Deep Reasoning Model Support**: Built-in support for reasoning models (e.g. OpenAI o1/o3, Moonshot Kimi, DeepSeek-R1) with customizable reasoning effort (`none`, `minimal`, `low`, `medium`, `high`), chain-of-thought stripping, automatic empty-response token-budget retries (`finish_reason="length"`), and fallback model support.
 - **Content-Based Duplicate Detection**: Uses SHA-256 byte hashing to detect duplicate uploads regardless of file renaming, preventing redundant disk consumption while allowing instant regeneration.
 - **Tailored Notes Styles**: Output in multiple structured Notes Styles (Executive Summary, Detailed Notes, Action Items Focus, Technical Minutes) and languages.
-- **Interactive Meeting Chat**: Question-and-answer conversation grounded in the active meeting's Meeting Notes and Transcript, featuring starter question chips ("What were the action items?", "Who owns what?").
+- **Interactive Meeting Chat**: Question-and-answer conversation grounded in the active **Notes Version**'s Meeting Notes, Transcript, and Screenshot OCR metadata, featuring starter question chips ("What were the action items?", "Who owns what?"), **Chat Attachments**, a **Meeting Notes version** selector, and header + inline token-budget status notices.
 - **Model Context Protocol (MCP)**: Native FastMCP implementation offering stdio and SSE transports for tool calling and artifact resource inspection.
 - **Docker & GitHub Actions CI**: Production-ready container images with non-root security and multi-stage `uv` caching for both Web UI and MCP services, backed by automated GitHub Actions CI for `pytest` and Docker builds.
 
@@ -238,7 +238,12 @@ Edit `.env` with your provider details. All settings can also be overridden or e
 | `LLM_NOTES_USE_BATCH_MAP_REDUCE` | `false` | Enable asynchronous OpenAI Batch API for map-reduce (`/v1/files` + `/v1/batches`). |
 | `LLM_NOTES_LENGTH_RETRY_ENABLED` | `true` | Retry once with enlarged token budget when output ends with `finish_reason="length"`. |
 | `LLM_NOTES_FALLBACK_MODEL` | *(unset — disabled)* | Fallback model invoked if the primary model produces no visible output. No hardcoded default; set it in `.env` to enable. |
-| `LLM_MAX_CHAT_REQUEST_BYTES` | `10485760` (10 MiB) | Maximum payload budget used to recommend screenshot capture frequency and bound Q&A grounding context. |
+| `LLM_MAX_CHAT_REQUEST_BYTES` | `10485760` (10 MiB) | Maximum payload budget used to recommend Screenshot capture frequency and bound notes-generation requests. |
+| `LLM_QA_CONTEXT_WINDOW_TOKENS` | `128000` | Per-turn context-window token cap for **Meeting Chat** (independent of `LLM_MAX_CHAT_REQUEST_BYTES`). |
+| `LLM_QA_SAFETY_RATIO` | `0.90` | Usable fraction of `LLM_QA_CONTEXT_WINDOW_TOKENS` before reserving output/reasoning tokens. |
+| `LLM_QA_IMAGE_TOKENS_DEFAULT` | `1024` | Fallback per-image token estimate when **Chat Attachment** dimensions cannot be read. |
+| `LLM_QA_MAX_NOTE_VERSIONS` | `3` | Maximum same-meeting **Notes Versions** kept per session before evicting the oldest version. |
+| `LLM_QA_MAX_IMAGES_PER_TURN` | `4` | Maximum **Chat Attachments** allowed in a single **Meeting Chat** turn. |
 
 ---
 
@@ -315,10 +320,11 @@ docker run -p 7860:7860 --env-file .env -v $(pwd)/artifacts:/app/artifacts meeti
   ![notes_demo](./docs/notes_demo.png)
 5. **Ask Questions in Meeting Chat**:
    - Switch to the **Meeting Chat** tab once Meeting Notes generation completes.
-   - Click starter question chips (e.g. *"What were the action items?"*, *"Who owns what?"*) to prefill the question input without auto-sending, or type your own question grounded in the Meeting Notes, Transcript, and Screenshot OCR/timestamp metadata.
+   - Click starter question chips (e.g. *"What were the action items?"*, *"Who owns what?"*) to prefill the question input without auto-sending, or type your own question and optionally attach up to 4 **Chat Attachments** (screenshots or annotated images, with or without text).
    ![chat_demo](./docs/chat_demo.png)
-   - You can change the **Model**, **Reasoning effort**, or **Meeting Notes language** dropdowns between turns to adjust how subsequent questions are answered.
-   - Click **Clear Chat** to clear the conversation history while keeping the current Meeting Notes and context intact, or **Reset** to clear all inputs, Meeting Notes, error banners, and chat history, hide the **Screenshots** tab, re-enable **Generate Meeting Notes**, and restore the capture sliders back to the friendly initial empty state (*"Add a Recording or Transcript to begin"*).
+   - Regenerating Meeting Notes for the same Recording or Transcript creates a new **Notes Version** (up to `LLM_QA_MAX_NOTE_VERSIONS`, default `3`), starts a fresh isolated chat session, and keeps the **Meeting Notes** tab pinned to the latest generation while you switch between **Notes Versions** using the **Meeting Notes version** selector in **Meeting Chat**.
+   - You can change the **Model** or **Reasoning effort** dropdowns between turns to adjust how subsequent questions are answered; **Meeting Chat** answers in the selected **Notes Version**'s language by default, and surfaces token-budget or condensed-digest notices in both the **Meeting Chat** header and inline in replies when limits are reached.
+   - Click **Clear Chat** to clear only the active **Notes Version**'s conversation history while keeping all **Notes Versions** intact, or **Reset** to clear all inputs, **Notes Versions**, Meeting Notes, error banners, and chat histories, hide the **Screenshots** tab, re-enable **Generate Meeting Notes**, and restore the capture sliders back to the friendly initial empty state (*"Add a Recording or Transcript to begin"*).
 
 ---
 
@@ -421,7 +427,7 @@ Add the following to your `claude_desktop_config.json`:
 
 ## Testing & CI
 
-The project contains a 310+ test suite covering the end-to-end pipeline, native Gemini and OpenAI-compatible video chunk transcription, Meeting Chat grounding/lifecycle/resilience, UI view-builders and handlers, LLM reasoning handling, and MCP integration without requiring network access:
+The project contains a 360+ test suite covering the end-to-end pipeline, native Gemini and OpenAI-compatible video chunk transcription, Meeting Chat grounding/token-budgeting/version-isolation/multimodal lifecycle and resilience, UI view-builders and handlers, LLM reasoning handling, and MCP integration without requiring network access. See [GLOSSARY.md](GLOSSARY.md), [specs/meeting-qa-chatbot.md](specs/meeting-qa-chatbot.md), [Isolated Multimodal Meeting Chat Design](docs/designs/isolated-multimodal-meeting-chat.md), and [ADR-0001](docs/adr/0001-isolated-versioned-meeting-chat.md) for specifications and architectural decisions:
 
 ```bash
 # Run all tests using uv
