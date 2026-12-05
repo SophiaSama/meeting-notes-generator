@@ -148,6 +148,7 @@ class _E2EPipelineService(PipelineService):
         model: str,
         output_language: str | None = None,
         reasoning_effort: str | None = None,
+        attachments: list | None = None,
     ) -> tuple[str, list[dict[str, str]]]:
         reply = (
             "**Action items** from the meeting:\n\n"

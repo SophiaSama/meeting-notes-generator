@@ -1404,6 +1404,13 @@ def create_web_app(
                 if raw_att:
                     resolved_attachments.append(str(raw_att))
 
+        qa_kwargs: dict[str, Any] = {
+            "output_language": None,
+            "reasoning_effort": effort,
+        }
+        if resolved_attachments:
+            qa_kwargs["attachments"] = resolved_attachments
+
         result = await asyncio.to_thread(
             resolved_pipeline.query_meeting_safe,
             payload.question,
@@ -1412,9 +1419,7 @@ def create_web_app(
             base_url,
             effective_key,
             model,
-            output_language=None,
-            reasoning_effort=effort,
-            attachments=resolved_attachments or None,
+            **qa_kwargs,
         )
         reply, updated_history = result
 
