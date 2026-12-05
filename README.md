@@ -6,7 +6,7 @@
 [![Docker Ready](https://img.shields.io/badge/docker-ready-blue.svg)](docker-compose.yml)
 [![MCP Enabled](https://img.shields.io/badge/MCP-fastmcp-green.svg)](mcp_server.py)
 
-**Meeting Notes Helper** is a multimodal meeting intelligence tool and local Gradio application that transforms meeting Recordings or Transcripts into structured Meeting Notes (rendered HTML, Markdown, and downloadable export) and enables grounded **Meeting Chat** using any OpenAI-compatible Provider and native Google Gemini or OpenAI-compatible audio transcription.
+**Meeting Notes Helper** is a multimodal meeting intelligence tool and local FastAPI web application that transforms meeting Recordings or Transcripts into structured Meeting Notes (rendered HTML, Markdown, and themed standalone HTML exports) and enables grounded **Meeting Chat** using any OpenAI-compatible Provider and native Google Gemini or OpenAI-compatible audio transcription.
 
 It also provides a first-class **Model Context Protocol (MCP)** server, enabling AI assistants such as Claude Desktop, VS Code Copilot, and Cursor to execute the entire meeting analysis pipeline programmatically.
 
@@ -14,6 +14,8 @@ It also provides a first-class **Model Context Protocol (MCP)** server, enabling
 
 ## Key Features
 
+- **Warm Editorial Web Workspace**: Zero-build FastAPI frontend with a calm two-pane layout, single-source **Recording** / **Transcript** dropzone, Light/Dark system-aware theme toggle, ~72ch editorial reading typography with GFM table support, and click-to-zoom **Screenshots** lightbox.
+- **Export Preview & Art-Style Export Themes**: Live sandboxed **Export Preview** modal with 7 curated **Export Themes** (*Default*, *Ink Wash*, *Ukiyo-e*, *Rococo*, *Impressionism*, *Hand-drawn Meadow*, *Yellow Cartoon*) and `Auto / Light / Dark` mode switching for standalone HTML downloads.
 - **Multimodal Recording & Transcript Input**: Process Recording files (`.mp4`, `.mkv`, `.webm`, etc.) with automatic Screenshot and audio extraction, or supply pre-existing Transcripts (`.txt`, `.md`, `.rtf`) to skip Recording processing.
 - **Native Gemini & OpenAI-Compatible Audio Transcription**: Supports native Google GenAI audio transcription (`gemini-3.5-transcribe` via `google-genai` with speaker diarization and timestamps) alongside OpenAI-compatible `/audio/transcriptions` endpoints (e.g. OpenAI, Groq Whisper), with upfront configuration and audio-track validation.
 - **Isolated, Token-Budgeted, Multimodal Meeting Chat**: Ask multi-turn follow-up questions in the **Meeting Chat** tab after generating Meeting Notes. **Meeting Chat** enforces its own per-turn context-window token budget (accounting for input, Screenshot OCR, **Chat Attachments**, output, and reasoning tokens) with value-ordered eviction that drops generated Meeting Notes before Transcript or Screenshot evidence, supports up to 4 user-attached images per turn, and isolates parallel chat sessions per same-meeting **Notes Version**.
@@ -35,8 +37,8 @@ It also provides a first-class **Model Context Protocol (MCP)** server, enabling
 ```mermaid
 flowchart TD
  A[main.py] --> B[setup_runtime_environment]
- B --> C[MeetingNotesApp]
- C --> D[Gradio UI]
+ B --> C[MeetingNotesWebApp]
+ C --> D[FastAPI Web UI]
 
  D --> E[Test Connection]
  E --> F[LLMService.test_connection]
@@ -82,8 +84,8 @@ flowchart TD
 	U --> V[Rendered Meeting Notes]
 
 	T --> W[Save Meeting Notes markdown in artifacts/meeting_minutes]
-	V --> X[Rendered Meeting Notes, Markdown, and Download HTML]
-	T --> CTX["Build session MeetingContext (gr.State)"]
+	V --> X[Rendered Meeting Notes, Markdown, Export Preview, and Download HTML]
+	T --> CTX["Build session MeetingContext (per-session store)"]
 	M_OCR --> CTX
 	QY --> CTX
 
@@ -98,15 +100,17 @@ flowchart TD
 
 | Component | Responsibility |
 | --- | --- |
-| `main.py` | Application entrypoint; bootstraps runtime and launches the Gradio UI. |
+| `main.py` | Application entrypoint; bootstraps runtime and launches the FastAPI Web UI. |
 | `mcp_server.py` | FastMCP server exposing tools and resources over stdio or SSE. |
 | `meeting_notes/bootstrap.py` | Environment setup, `.env` parsing, telemetry suppression, and proxy configuration. |
-| `meeting_notes/views.py` | Pure presentation view helpers and `ResultsPaneState` state transitions (Provider chip, empty state, 4-step stage progress card, `Screenshots` tab visibility, error banners, and starter questions). |
-| `meeting_notes/ui.py` | Gradio interface layout, inline header Provider status chip, `localStorage`-persisted theme toggle, stage progress tracking, context-sensitive capture controls, session-isolated `gr.State` management, and **Meeting Chat**. |
+| `meeting_notes/views.py` | Pure presentation helpers (stage mapping, elapsed formatting, error classification, and starter questions). |
+| `meeting_notes/web.py` | FastAPI server, per-tab isolated session store, single-source upload endpoints, SSE 4-stage progress streaming, **Export Preview** / download retheming, and **Meeting Chat** API. |
+| `meeting_notes/static/` | Zero-build Warm Editorial frontend (`index.html`, `styles.css`, `app.js`) with system-aware Light/Dark toggle, `<dialog>` modals, and sandboxed `Export Preview`. |
+| `meeting_notes/themes.py` | 7 art-style **Export Theme** palettes and CSS generators used exclusively by **Export Preview** and exported HTML files. |
 | `meeting_notes/pipeline.py` | End-to-end orchestration, parallel visual/audio branch execution, upload deduplication, `MeetingContext` construction, grounded multi-turn Q&A (`query_meeting` / `query_meeting_safe`), token budgeting, and fallback management. |
 | `meeting_notes/video.py` | Video metadata probing, Screenshot sampling, concurrent `ffmpeg` audio windowing, native Google Gemini (`google-genai`) and OpenAI-compatible transcription routing, audio-track detection, and boundary text deduplication. |
 | `meeting_notes/llm.py` | Unified client wrapper for OpenAI-compatible chat, vision, batch, and transcription endpoints with reasoning control. |
-| `meeting_notes/notes.py` | Markdown parsing, Screenshot embedding, template rendering, and HTML Meeting Notes generation. |
+| `meeting_notes/notes.py` | Markdown parsing (including GFM tables and inline code), Screenshot embedding, preview fragment extraction, and themed HTML Meeting Notes generation. |
 
 ---
 
@@ -121,22 +125,32 @@ meeting-notes-generator/
 │   ├── meeting_minutes/        # Markdown Meeting Notes (*.minutes.md)
 │   ├── transcripts/            # Chunk transcripts, full text, and manifests
 │   └── uploads/                # Staged uploads and .upload_index.json
-├── docs/                       # Technical documentation and ADRs
-│   └── kimi-reasoning-response-handling.md
+├── docs/                       # Technical documentation, ADRs, and UI screenshots
+│   ├── adr/
+│   │   ├── 0001-fastapi-zero-build-web-ui.md
+│   │   └── 0002-export-only-art-themes.md
+│   ├── export_preview.png
+│   ├── kimi-reasoning-response-handling.md
+│   ├── meeting_chat.png
+│   └── notes_preview.png
 ├── meeting_notes/              # Core application package
+│   ├── static/                 # Zero-build frontend (index.html, styles.css, app.js)
 │   ├── __init__.py
 │   ├── bootstrap.py            # Runtime configuration and environment loading
 │   ├── llm.py                  # LLM, Batch, and Audio client service
-│   ├── notes.py                # Markdown to HTML Meeting Notes generator
+│   ├── notes.py                # Markdown to HTML Meeting Notes & table/retheme helpers
 │   ├── pipeline.py             # Main processing pipeline & Meeting Chat service
-│   ├── ui.py                   # Gradio Web UI definition & Meeting Chat wiring
+│   ├── themes.py               # Art-style Export Themes for Export Preview & downloads
 │   ├── video.py                # Video extraction, Gemini/OpenAI audio transcription
-│   └── views.py                # Pure presentation view helpers & ResultsPaneState
+│   ├── views.py                # Pure presentation helpers & error classification
+│   └── web.py                  # FastAPI Web UI server, SSE streaming & session store
 ├── specs/                      # Feature specifications
+│   ├── art-style-themes.md     # Original art-style themes specification
 │   ├── meeting-qa-chatbot.md   # Meeting Q&A Chatbot specification
+│   ├── modern-web-workspace.md # Warm Editorial FastAPI workspace specification
 │   ├── polished-ui.md          # Polished UI specification
 │   └── ui-fast-wins.md         # UI fast-wins polish specification
-├── tests/                      # Automated test suite (310+ tests)
+├── tests/                      # Automated test suite
 │   ├── conftest.py
 │   ├── test_e2e_pipeline.py
 │   ├── test_llm_reasoning_control.py
@@ -146,10 +160,13 @@ meeting-notes-generator/
 │   ├── test_meeting_qa_chatbot.py
 │   ├── test_meeting_qa_lifecycle.py
 │   ├── test_meeting_qa_resilience.py
+│   ├── test_notes_markdown.py
 │   ├── test_terminology.py
-│   ├── test_ui_handlers.py
+│   ├── test_themes.py
 │   ├── test_video_service.py
-│   └── test_views.py
+│   ├── test_views.py
+│   ├── test_web_api.py
+│   └── test_web_e2e.py
 ├── GLOSSARY.md                 # Domain glossary for UI & docs
 ├── .dockerignore
 ├── .env.example                # Template for environment configuration
@@ -259,13 +276,13 @@ uv run python main.py
 python main.py
 ```
 
-The Gradio web interface will open at `http://127.0.0.1:7860` (or the next available port up to `7870`).
+The Web UI will open at `http://127.0.0.1:7860` (or the next available port up to `7870`).
 
 ### 2. Run with Docker & Docker Compose
 
 Preconfigured Docker configurations allow running without local Python/FFmpeg installation.
 
-#### Start the Gradio Web UI
+#### Start the Web UI
 
 ```bash
 docker compose up -d
@@ -296,35 +313,42 @@ docker run -p 7860:7860 --env-file .env -v $(pwd)/artifacts:/app/artifacts meeti
 ## How to Use the Web UI
 
 1. **Verify Provider Connection**:
-   - Check the inline **Provider** status chip in the header row next to the theme toggle (`☀️ Light` / `🌙 Dark`, persisted across reloads in `localStorage`): it shows `Connected: <model>` when configured or `Not configured` if an API key is missing.
-   - In the **Provider Settings** accordion (which auto-collapses when configured, or opens highlighted when unconfigured), confirm your Base URL, API Key, Model, and Reasoning effort.
-   - Click **Test Connection** to verify connectivity; the status chip updates immediately.
+   - Check the **Provider** status pill in the top bar next to the system-aware Light/Dark toggle: it displays `Connected · <model>` when configured or `Not configured — Set up` if an API key is missing.
+   - Click the pill to open the **Provider Settings** dialog and confirm your Base URL, API Key (stored in tab memory only; blank keeps the server `.env` default), Model, and Reasoning effort.
+   - Click **Test Connection** to verify connectivity; the top-bar status pill updates immediately.
 2. **Add a Recording or Transcript**:
-   - **Recording**: Add a meeting video file (`.mp4`, `.mov`, `.mkv`, etc.). The app analyzes duration and automatically recommends optimal Screenshot capture intervals and max Screenshots based on payload budget.
-   - **Transcript**: Optionally add a text Transcript (`.txt`, `.md`, `.rtf`). Skips Screenshot extraction, OCR, and audio transcription stages entirely; when no Recording is present, **Screenshot interval (seconds)**, **Max screenshots**, and the capture hint are hidden automatically and restored if a Recording is added or the Transcript is cleared.
+   - Use the unified single-source dropzone (`Recording` | `Transcript` — uploading one replaces the other automatically):
+     - **Recording**: Drop a meeting video file (`.mp4`, `.mov`, `.mkv`, etc.). The app probes duration and recommends optimal **Screenshot interval (seconds)** and **Max screenshots** settings inside the collapsible **Capture settings** panel.
+     - **Transcript**: Drop a text Transcript (`.txt`, `.md`, `.rtf`) to skip Screenshot extraction, OCR, and audio transcription; **Capture settings** hides automatically when only a Transcript is loaded.
 3. **Configure Meeting Notes**:
    - Select **Notes Style**:
      - *Executive Summary*: High-level summary, key decisions, and prioritized actions.
      - *Detailed Notes*: In-depth topical discussion breakdown and full context.
      - *Action Items Focus*: Dedicated action items grouped by owner and urgency.
      - *Technical Minutes*: Structured formal minutes with agenda, technical specifications, and motions.
-   - Select **Meeting Notes language** (English, Spanish, French, German, Japanese, Chinese, Portuguese, Korean, etc.).
+   - Select **Meeting Notes language** (English, Spanish, French, German, Japanese, Chinese, Portuguese, Korean).
 4. **Generate Meeting Notes**:
    - Click **Generate Meeting Notes** (the button locks as **Generating...** while running and unlocks on completion, failure, or **Reset**).
-   - Monitor real-time progress: the results pane displays a 4-step progress card (**Extracting Screenshots**, **Transcribing**, **Summarizing**, **Done**) alongside an elapsed-time indicator (marking Recording-only steps as skipped on Transcript-only runs).
+   - Monitor real-time progress via SSE: the canvas displays a 4-step progress card (**Extracting Screenshots**, **Transcribing**, **Summarizing**, **Done**) alongside an elapsed-time indicator (marking Recording-only steps as skipped on Transcript-only runs).
    - If an error occurs, an actionable dismissible error banner identifies the cause (e.g. invalid key, missing FFmpeg, payload size) and suggests a fix.
    - Review generated Meeting Notes across the results tabs:
-     - **Rendered Meeting Notes**: The primary rendered HTML view post-generation, complete with compact, right-aligned **Copy Markdown** and **Download HTML** quick-share buttons.
-     - **Markdown**: Secondary tab containing raw Markdown Meeting Notes for editing or inspection.
-     - **Screenshots**: Dedicated tab displaying extracted presentation Screenshots (hidden automatically when no Screenshots exist, such as on Transcript-only runs).
-  ![notes_demo](./docs/notes_demo.png)
-5. **Ask Questions in Meeting Chat**:
+     - **Rendered Meeting Notes**: Editorial reading view supporting structured sections, Markdown tables, and embedded Screenshots, paired with **Copy Markdown**, **Export Preview**, and **Download HTML** toolbar actions.
+     - **Markdown**: Raw Markdown Meeting Notes for editing or inspection.
+     - **Screenshots**: Dedicated grid displaying extracted presentation Screenshots with click-to-zoom lightbox inspection (hidden automatically when no Screenshots exist).
+   ![Rendered Meeting Notes](./docs/notes_preview.png)
+5. **Preview & Download with Export Themes**:
+   - Click **Export Preview** to open the live preview modal with 7 art-style **Export Themes** (*Default*, *Ink Wash*, *Ukiyo-e*, *Rococo*, *Impressionism*, *Hand-drawn Meadow*, *Yellow Cartoon*) and an `Auto / Light / Dark` mode selector.
+   - Click **Download HTML** to export a self-contained HTML file with your chosen **Export Theme** and an embedded offline theme/mode picker for recipients.
+   ![Export Preview](./docs/export_preview.png)
+6. **Ask Questions in Meeting Chat**:
    - Switch to the **Meeting Chat** tab once Meeting Notes generation completes.
-   - Click starter question chips (e.g. *"What were the action items?"*, *"Who owns what?"*) to prefill the question input without auto-sending, or type your own question and optionally attach up to 4 **Chat Attachments** (screenshots or annotated images, with or without text).
-   ![chat_demo](./docs/chat_demo.png)
-   - Regenerating Meeting Notes for the same Recording or Transcript creates a new **Notes Version** (up to `LLM_QA_MAX_NOTE_VERSIONS`, default `3`), starts a fresh isolated chat session, and keeps the **Meeting Notes** tab pinned to the latest generation while you switch between **Notes Versions** using the **Meeting Notes version** selector in **Meeting Chat**.
-   - You can change the **Model** or **Reasoning effort** dropdowns between turns to adjust how subsequent questions are answered; **Meeting Chat** answers in the selected **Notes Version**'s language by default, and surfaces token-budget or condensed-digest notices in both the **Meeting Chat** header and inline in replies when limits are reached.
-   - Click **Clear Chat** to clear only the active **Notes Version**'s conversation history while keeping all **Notes Versions** intact, or **Reset** to clear all inputs, **Notes Versions**, Meeting Notes, error banners, and chat histories, hide the **Screenshots** tab, re-enable **Generate Meeting Notes**, and restore the capture sliders back to the friendly initial empty state (*"Add a Recording or Transcript to begin"*).
+   - Click starter question chips (e.g. *"What were the action items?"*, *"Who owns what?"*) to prefill the question input without auto-sending, or type your own question grounded in the Meeting Notes, Transcript, and Screenshot OCR/timestamp metadata and optionally attach up to 4 **Chat Attachments** (screenshots or annotated images, with or without text).
+   ![Meeting Chat](./docs/meeting_chat.png)
+   - Regenerating Meeting Notes for the same Recording or Transcript creates a new **Notes Version** (up to `LLM_QA_MAX_NOTE_VERSIONS`, default `3`), starts a fresh isolated chat session, and lets you switch between **Notes Versions** using the **Notes Version** selector in **Meeting Chat**.
+   - You can change the **Model** or **Reasoning effort** settings between turns to adjust how subsequent questions are answered; **Meeting Chat** answers in the selected **Notes Version**'s language by default, and surfaces token-budget or condensed-digest notices in both the **Meeting Chat** header and inline in replies when limits are reached.
+   - Click **Clear Chat** to clear only the active **Notes Version**'s conversation history while keeping all **Notes Versions** intact, or **Reset** in the top bar to clear all inputs, **Notes Versions**, Meeting Notes, error banners, and chat histories back to the initial empty state (*"Add a Recording or Transcript to begin"*).
+7. **Export to Obsidian**:
+   - Click **Export to Obsidian** in the results toolbar after generating Meeting Notes to choose an **Obsidian Vault Path** (using the native folder picker or manual input), preview the target folder/attachment layout and distilled Meeting Chat FAQ, edit the FAQ draft if desired, review any existing-folder overwrite warning, and write the vault bundle cleanly without touching unrelated files.
 
 ---
 
@@ -427,7 +451,7 @@ Add the following to your `claude_desktop_config.json`:
 
 ## Testing & CI
 
-The project contains a 360+ test suite covering the end-to-end pipeline, native Gemini and OpenAI-compatible video chunk transcription, Meeting Chat grounding/token-budgeting/version-isolation/multimodal lifecycle and resilience, UI view-builders and handlers, LLM reasoning handling, and MCP integration without requiring network access. See [GLOSSARY.md](GLOSSARY.md), [specs/meeting-qa-chatbot.md](specs/meeting-qa-chatbot.md), [Isolated Multimodal Meeting Chat Design](docs/designs/isolated-multimodal-meeting-chat.md), and [ADR-0001](docs/adr/0001-isolated-versioned-meeting-chat.md) for specifications and architectural decisions:
+The project contains a 380+ test suite covering the end-to-end pipeline, native Gemini and OpenAI-compatible video chunk transcription, Meeting Chat grounding/token-budgeting/version-isolation/multimodal lifecycle and resilience, FastAPI Web UI & SSE endpoints, Export Preview themes, Obsidian Vault Export, Playwright browser E2E, LLM reasoning handling, and MCP integration without requiring network access. See [GLOSSARY.md](GLOSSARY.md), [specs/meeting-qa-chatbot.md](specs/meeting-qa-chatbot.md), [specs/modern-web-workspace.md](specs/modern-web-workspace.md), [ADR-0001](docs/adr/0001-isolated-versioned-meeting-chat.md), [ADR-0002](docs/adr/0002-fastapi-zero-build-web-ui.md), and [ADR-0003](docs/adr/0003-export-only-art-themes.md) for specifications and architectural decisions:
 
 ```bash
 # Run all tests using uv
