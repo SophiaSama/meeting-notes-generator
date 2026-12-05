@@ -28,10 +28,6 @@ playwright_sync = pytest.importorskip(
 )
 sync_playwright = playwright_sync.sync_playwright
 
-SCRATCH_DIR = Path(
-    "/Users/ruiping/.gemini/antigravity/brain/04d8fa4a-1022-446a-9316-3191868daf23/scratch"
-)
-
 
 def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -232,7 +228,11 @@ def browser():
             b.close()
 
 
-def test_color_scheme_toggle_persistence_and_cross_tab_sync(browser: Any, live_url: str):
+def test_color_scheme_toggle_persistence_and_cross_tab_sync(
+    browser: Any,
+    live_url: str,
+    tmp_path: Path,
+):
     """Main UI follows OS color-scheme, persists explicit override, removes on system match, and syncs across tabs."""
     ctx = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="light")
     page1 = ctx.new_page()
@@ -251,8 +251,7 @@ def test_color_scheme_toggle_persistence_and_cross_tab_sync(browser: Any, live_u
         assert page1.locator("[data-art-theme]").count() == 0
         assert page1.evaluate("() => document.querySelector('meta[name=\"color-scheme\"]').content") == "light dark"
 
-        SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
-        page1.screenshot(path=str(SCRATCH_DIR / "web_light_empty.png"), full_page=True)
+        page1.screenshot(path=str(tmp_path / "web_light_empty.png"), full_page=True)
 
         # Toggle to dark (differs from OS light -> stored in localStorage and synced to page2)
         page1.locator("#theme-toggle-btn").click()
@@ -277,6 +276,7 @@ def test_full_editorial_flow_and_export_preview_art_themes(
     browser: Any,
     live_url: str,
     e2e_assets: dict[str, Any],
+    tmp_path: Path,
 ):
     """End-to-end flow: Provider dialog, Recording upload, generation, Chat, and iframe-isolated Export Preview."""
     ctx = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="dark")
@@ -289,7 +289,6 @@ def test_full_editorial_flow_and_export_preview_art_themes(
     try:
         page.goto(live_url, wait_until="networkidle")
         page.locator("#provider-pill.is-connected").wait_for(state="visible", timeout=5_000)
-        SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
 
         # 1. Open Provider Settings dialog & test connection
         page.locator("#provider-pill").click()
@@ -298,7 +297,7 @@ def test_full_editorial_flow_and_export_preview_art_themes(
         page.wait_for_function(
             "() => document.getElementById('test-connection-result').textContent.includes('✅')"
         )
-        page.screenshot(path=str(SCRATCH_DIR / "web_provider_modal.png"))
+        page.screenshot(path=str(tmp_path / "web_provider_modal.png"))
         page.locator("#provider-dialog .modal-close-btn").click()
         page.locator("#provider-dialog").wait_for(state="hidden", timeout=5_000)
 
@@ -318,7 +317,7 @@ def test_full_editorial_flow_and_export_preview_art_themes(
         assert "<style" not in article_html.lower()
         assert page.locator("#rendered-notes-article table thead th").count() == 2
         assert page.locator("#rendered-notes-article table tbody tr").count() == 3
-        page.screenshot(path=str(SCRATCH_DIR / "web_dark_notes.png"), full_page=True)
+        page.screenshot(path=str(tmp_path / "web_dark_notes.png"), full_page=True)
 
         # 4. Screenshots tab & Lightbox
         page.locator("#tab-btn-screenshots").click()
@@ -332,7 +331,7 @@ def test_full_editorial_flow_and_export_preview_art_themes(
         page.locator(".chat-msg-assistant").first.wait_for(state="visible", timeout=5_000)
         assert "AI Engineering Team" in page.locator(".chat-msg-assistant").first.inner_text()
         assert page.locator(".chat-msg-assistant table tbody tr").count() == 2
-        page.screenshot(path=str(SCRATCH_DIR / "web_chat.png"), full_page=True)
+        page.screenshot(path=str(tmp_path / "web_chat.png"), full_page=True)
 
         # 6. Export Preview modal: all 7 themes live INSIDE the iframe, never mutating the host page
         host_bg_before = page.evaluate("() => getComputedStyle(document.body).backgroundColor")
@@ -359,7 +358,7 @@ def test_full_editorial_flow_and_export_preview_art_themes(
         assert frame.locator("table tbody tr").count() == 3
         ink_bg = ink_body.evaluate("el => getComputedStyle(el).backgroundColor")
         page.wait_for_timeout(200)
-        page.screenshot(path=str(SCRATCH_DIR / "web_export_preview_inkwash.png"))
+        page.screenshot(path=str(tmp_path / "web_export_preview_inkwash.png"))
 
         # Switch to Hand-drawn Meadow + Light
         page.locator('#export-preview-dialog [data-export-mode="light"]').click()
@@ -368,7 +367,7 @@ def test_full_editorial_flow_and_export_preview_art_themes(
         meadow_body.wait_for(state="visible", timeout=5_000)
         meadow_bg = meadow_body.evaluate("el => getComputedStyle(el).backgroundColor")
         page.wait_for_timeout(200)
-        page.screenshot(path=str(SCRATCH_DIR / "web_export_preview_meadow.png"))
+        page.screenshot(path=str(tmp_path / "web_export_preview_meadow.png"))
 
         assert ink_bg != meadow_bg
         host_bg_after = page.evaluate("() => getComputedStyle(document.body).backgroundColor")
