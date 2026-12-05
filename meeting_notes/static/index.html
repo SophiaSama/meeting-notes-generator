@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const savedScheme = localStorage.getItem("meeting-notes-color-scheme");
+      if (savedScheme === "light" || savedScheme === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = savedScheme;
+      }
+    } catch (e) {}
+  </script>
+  <title>Meeting Notes Helper</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 28 28" width="26" height="26" aria-hidden="true">
+          <rect x="2" y="2" width="24" height="24" rx="7" fill="currentColor" opacity="0.12"/>
+          <path d="M8.5 9.5h11M8.5 14h7.5M8.5 18.5h9.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          <circle cx="20" cy="18.5" r="2.2" fill="currentColor"/>
+        </svg>
+        <span class="brand-name">Meeting Notes Helper</span>
+      </div>
+
+      <div class="topbar-actions">
+        <button
+          type="button"
+          id="provider-pill"
+          class="provider-pill is-unconfigured"
+          aria-haspopup="dialog"
+          aria-controls="provider-dialog"
+        >
+          <span class="provider-dot" aria-hidden="true"></span>
+          <span id="provider-pill-text">Not configured — Set up</span>
+        </button>
+
+        <button
+          type="button"
+          id="theme-toggle-btn"
+          class="icon-btn"
+          title="Toggle color scheme"
+        >
+          <span class="theme-opt theme-opt-dark">
+            <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M16.5 11.4A6.8 6.8 0 0 1 8.6 3.5a7 7 0 1 0 7.9 7.9Z"/>
+            </svg>
+            <span class="sr-only">Switch to dark theme</span>
+          </span>
+          <span class="theme-opt theme-opt-light">
+            <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="10" cy="10" r="3.5"/>
+              <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4"/>
+            </svg>
+            <span class="sr-only">Switch to light theme</span>
+          </span>
+        </button>
+
+        <button type="button" id="reset-btn" class="ghost-btn">Reset</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="studio-rail" aria-label="Input controls">
+      <section class="rail-card">
+        <div class="source-switcher" role="tablist" aria-label="Input source">
+          <button
+            type="button"
+            id="source-tab-recording"
+            class="segment-btn is-active"
+            role="tab"
+            aria-selected="true"
+            data-source="recording"
+          >
+            Recording
+          </button>
+          <button
+            type="button"
+            id="source-tab-transcript"
+            class="segment-btn"
+            role="tab"
+            aria-selected="false"
+            data-source="transcript"
+          >
+            Transcript
+          </button>
+        </div>
+
+        <div
+          id="dropzone"
+          class="dropzone"
+          tabindex="0"
+          role="button"
+          aria-describedby="dropzone-hint"
+        >
+          <input
+            type="file"
+            id="file-input"
+            class="sr-only"
+            accept="video/*,.txt,.md,.rtf"
+          >
+          <div id="dropzone-empty" class="dropzone-empty">
+            <div class="dropzone-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 15V4m0 0-4 4m4-4 4 4"/>
+                <path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>
+              </svg>
+            </div>
+            <p class="dropzone-title" id="dropzone-title">Drop a Recording here</p>
+            <p class="dropzone-hint" id="dropzone-hint">Video file, or drop a .txt / .md / .rtf Transcript</p>
+          </div>
+        </div>
+
+        <div id="active-file-card" class="active-file-card" hidden>
+          <div class="file-meta">
+            <span id="active-file-badge" class="file-kind-badge">Recording</span>
+            <span id="active-file-name" class="file-name"></span>
+            <span id="active-file-size" class="file-size"></span>
+          </div>
+          <button
+            type="button"
+            id="remove-file-btn"
+            class="icon-btn icon-btn-sm"
+            aria-label="Remove uploaded file"
+          >
+            &times;
+          </button>
+        </div>
+
+        <div id="duplicate-notice" class="inline-notice inline-notice-warn" role="status" hidden></div>
+      </section>
+
+      <section class="rail-card rail-fields">
+        <div class="field-group">
+          <label class="field-label" for="notes-style-select">Notes Style</label>
+          <select id="notes-style-select" class="field-control"></select>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="language-select">Meeting Notes language</label>
+          <select id="language-select" class="field-control"></select>
+        </div>
+
+        <details id="capture-details" class="capture-details">
+          <summary class="capture-summary">
+            <span>Capture settings</span>
+            <span id="capture-summary-meta" class="capture-summary-meta">Every 30s &middot; max 8</span>
+          </summary>
+
+          <div class="capture-body">
+            <div class="slider-field">
+              <div class="slider-header">
+                <label class="field-label" for="interval-slider">Screenshot interval (seconds)</label>
+                <output id="interval-value" class="slider-value" for="interval-slider">30s</output>
+              </div>
+              <input
+                type="range"
+                id="interval-slider"
+                min="10"
+                max="600"
+                step="5"
+                value="30"
+              >
+            </div>
+
+            <div class="slider-field">
+              <div class="slider-header">
+                <label class="field-label" for="max-frames-slider">Max screenshots</label>
+                <output id="max-frames-value" class="slider-value" for="max-frames-slider">8</output>
+              </div>
+              <input
+                type="range"
+                id="max-frames-slider"
+                min="1"
+                max="120"
+                step="1"
+                value="8"
+              >
+            </div>
+
+            <div id="capture-hint" class="capture-hint" hidden></div>
+          </div>
+        </details>
+      </section>
+
+      <div id="unconfigured-hint" class="inline-notice inline-notice-warn" hidden>
+        <span>Provider API key is not configured yet.</span>
+        <button type="button" id="open-provider-inline-btn" class="text-link-btn">Open Provider Settings</button>
+      </div>
+
+      <div class="generate-sticky">
+        <button type="button" id="generate-btn" class="primary-btn">
+          <span class="btn-spinner" aria-hidden="true"></span>
+          <span id="generate-btn-label">Generate Meeting Notes</span>
+        </button>
+      </div>
+    </aside>
+
+    <section class="editorial-canvas" aria-label="Meeting Notes workspace">
+      <div id="error-banner" class="error-banner" role="alert" hidden>
+        <div class="error-banner-icon" aria-hidden="true">!</div>
+        <div class="error-banner-body">
+          <div class="error-banner-cause"><strong>Error:</strong> <span id="error-cause"></span></div>
+          <div class="error-banner-fix"><strong>Suggested fix:</strong> <span id="error-fix"></span></div>
+        </div>
+        <button type="button" id="dismiss-error-btn" class="icon-btn icon-btn-sm" aria-label="Dismiss error">&times;</button>
+      </div>
+
+      <div id="empty-state" class="empty-state" role="status">
+        <div class="empty-illustration" aria-hidden="true">
+          <svg viewBox="0 0 120 92" width="120" height="92" fill="none">
+            <rect x="18" y="10" width="66" height="72" rx="10" fill="currentColor" fill-opacity="0.05" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.5"/>
+            <path d="M32 29h38M32 41h30M32 53h24" stroke="currentColor" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
+            <rect x="64" y="42" width="40" height="34" rx="8" fill="var(--bg-surface)" stroke="var(--accent)" stroke-width="1.6"/>
+            <path d="M74 55h20M74 63h13" stroke="var(--accent)" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <h1 class="empty-title">No Meeting Notes yet</h1>
+        <p class="empty-subtitle">Add a Recording or Transcript to begin</p>
+        <ol class="empty-steps">
+          <li><span>1</span> Drop a Recording or Transcript</li>
+          <li><span>2</span> Choose Notes Style &amp; language</li>
+          <li><span>3</span> Read, export, or ask Meeting Chat</li>
+        </ol>
+      </div>
+
+      <div id="progress-state" class="progress-state" role="status" aria-live="polite" hidden>
+        <div class="progress-card">
+          <div class="progress-header">
+            <span id="progress-spinner" class="progress-spinner" aria-hidden="true"></span>
+            <span id="progress-stage-title" class="progress-stage-title">Extracting Screenshots</span>
+            <span id="progress-elapsed" class="progress-elapsed">0s</span>
+          </div>
+          <ol id="progress-steps" class="progress-steps">
+            <li class="progress-step" data-step="Extracting Screenshots">
+              <span class="step-dot">1</span>
+              <span class="step-label">Extracting Screenshots</span>
+              <span class="step-badge" hidden>Skipped</span>
+            </li>
+            <li class="progress-step" data-step="Transcribing">
+              <span class="step-dot">2</span>
+              <span class="step-label">Transcribing</span>
+              <span class="step-badge" hidden>Skipped</span>
+            </li>
+            <li class="progress-step" data-step="Summarizing">
+              <span class="step-dot">3</span>
+              <span class="step-label">Summarizing</span>
+              <span class="step-badge" hidden>Skipped</span>
+            </li>
+            <li class="progress-step" data-step="Done">
+              <span class="step-dot">4</span>
+              <span class="step-label">Done</span>
+              <span class="step-badge" hidden>Skipped</span>
+            </li>
+          </ol>
+        </div>
+      </div>
+
+      <div id="results-state" class="results-state" hidden>
+        <div class="results-toolbar">
+          <div class="results-tabs" role="tablist" aria-label="Results view">
+            <button
+              type="button"
+              id="tab-btn-rendered"
+              class="tab-btn is-active"
+              role="tab"
+              aria-selected="true"
+              aria-controls="panel-rendered"
+              data-tab="rendered"
+            >
+              Rendered Meeting Notes
+            </button>
+            <button
+              type="button"
+              id="tab-btn-markdown"
+              class="tab-btn"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-markdown"
+              data-tab="markdown"
+            >
+              Markdown
+            </button>
+            <button
+              type="button"
+              id="tab-btn-screenshots"
+              class="tab-btn"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-screenshots"
+              data-tab="screenshots"
+              hidden
+            >
+              Screenshots
+            </button>
+            <button
+              type="button"
+              id="tab-btn-chat"
+              class="tab-btn"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-chat"
+              data-tab="chat"
+            >
+              Meeting Chat
+            </button>
+          </div>
+
+          <div class="results-actions">
+            <button type="button" id="copy-md-btn" class="secondary-btn">Copy Markdown</button>
+            <button type="button" id="export-preview-btn" class="secondary-btn accent-outline-btn">Export Preview</button>
+            <button type="button" id="download-html-btn" class="secondary-btn">Download HTML</button>
+            <button type="button" id="export-obsidian-btn" class="secondary-btn">Export to Obsidian</button>
+          </div>
+        </div>
+
+        <div id="panel-rendered" class="tab-panel is-active" role="tabpanel" aria-labelledby="tab-btn-rendered">
+          <article id="rendered-notes-article" class="notes-article"></article>
+        </div>
+
+        <div id="panel-markdown" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-markdown" hidden>
+          <div class="markdown-card">
+            <pre id="markdown-output" class="markdown-pre"></pre>
+          </div>
+        </div>
+
+        <div id="panel-screenshots" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-screenshots" hidden>
+          <div id="screenshots-grid" class="screenshots-grid"></div>
+        </div>
+
+        <div id="panel-chat" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-chat" hidden>
+          <div class="chat-shell">
+            <div id="chat-version-bar" class="chat-version-bar" hidden>
+              <div class="chat-version-field">
+                <label class="chat-version-label" for="notes-version-select">Notes Version</label>
+                <select id="notes-version-select" class="field-control chat-version-select" aria-label="Notes Version"></select>
+              </div>
+              <div id="chat-budget-status" class="chat-budget-status" role="status" aria-live="polite" hidden></div>
+            </div>
+
+            <div id="chat-messages" class="chat-messages" aria-live="polite">
+              <div id="chat-empty-hint" class="chat-empty-hint">
+                Ask follow-up questions grounded in the Meeting Notes, Transcript, and Screenshots.
+              </div>
+            </div>
+
+            <div id="chat-starters" class="chat-starters" hidden></div>
+
+            <form id="chat-form" class="chat-composer">
+              <div id="chat-attachments-list" class="chat-attachments-list" hidden></div>
+              <input type="file" id="chat-attach-input" accept="image/*" multiple hidden>
+              <label class="sr-only" for="chat-input">Question</label>
+              <textarea
+                id="chat-input"
+                class="chat-input"
+                rows="2"
+                placeholder="Ask a question about the meeting..."
+              ></textarea>
+              <div class="chat-composer-actions">
+                <button type="button" id="chat-attach-btn" class="ghost-btn compact-btn" title="Attach image for Meeting Chat">Attach Image</button>
+                <div class="chat-composer-right">
+                  <button type="button" id="clear-chat-btn" class="ghost-btn">Clear Chat</button>
+                  <button type="submit" id="send-chat-btn" class="primary-btn compact-btn">Send</button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="provider-dialog" class="modal-dialog provider-dialog" closedby="any" aria-labelledby="provider-dialog-title">
+    <div class="modal-header">
+      <div>
+        <h2 id="provider-dialog-title" class="modal-title">Provider Settings</h2>
+        <p class="modal-subtitle">Configure the OpenAI-compatible model endpoint for this session.</p>
+      </div>
+      <button type="button" class="icon-btn modal-close-btn" data-close-dialog="provider-dialog" aria-label="Close Provider Settings">&times;</button>
+    </div>
+
+    <div class="modal-body provider-form">
+      <div class="field-group">
+        <label class="field-label" for="provider-base-url">Base URL</label>
+        <input type="url" id="provider-base-url" class="field-control" placeholder="https://api.openai.com/v1">
+      </div>
+
+      <div class="field-group">
+        <label class="field-label" for="provider-api-key">API Key</label>
+        <div class="password-wrap">
+          <input type="password" id="provider-api-key" class="field-control" placeholder="Leave blank to use configured server default" autocomplete="off">
+          <button type="button" id="toggle-key-visibility" class="ghost-btn compact-btn" aria-pressed="false">Show</button>
+        </div>
+        <p id="provider-key-help" class="field-help">Stored in browser tab memory only; never written to localStorage.</p>
+      </div>
+
+      <div class="provider-grid-2">
+        <div class="field-group">
+          <label class="field-label" for="provider-model">Model</label>
+          <input type="text" id="provider-model" class="field-control" placeholder="gpt-4o-mini">
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="provider-reasoning">Reasoning effort</label>
+          <select id="provider-reasoning" class="field-control"></select>
+        </div>
+      </div>
+
+      <div class="provider-test-row">
+        <button type="button" id="test-connection-btn" class="secondary-btn">Test Connection</button>
+        <span id="test-connection-result" class="test-result" role="status" aria-live="polite"></span>
+      </div>
+
+      <details class="env-defaults-details">
+        <summary>Server environment defaults</summary>
+        <ul id="env-defaults-list" class="env-defaults-list"></ul>
+      </details>
+    </div>
+
+    <div class="modal-footer">
+      <button type="button" class="primary-btn compact-btn" data-close-dialog="provider-dialog">Done</button>
+    </div>
+  </dialog>
+
+  <dialog id="export-preview-dialog" class="modal-dialog export-dialog" closedby="any" aria-labelledby="export-dialog-title">
+    <div class="modal-header export-modal-header">
+      <div>
+        <h2 id="export-dialog-title" class="modal-title">Export Preview</h2>
+        <p class="modal-subtitle">Choose an Export Theme for your standalone HTML Meeting Notes.</p>
+      </div>
+      <div class="export-header-controls">
+        <div class="mode-segmented" role="group" aria-label="Export mode">
+          <button type="button" class="mode-btn is-active" data-export-mode="auto">Auto</button>
+          <button type="button" class="mode-btn" data-export-mode="light">Light</button>
+          <button type="button" class="mode-btn" data-export-mode="dark">Dark</button>
+        </div>
+        <button type="button" id="modal-download-html-btn" class="primary-btn compact-btn">Download HTML</button>
+        <button type="button" class="icon-btn modal-close-btn" data-close-dialog="export-preview-dialog" aria-label="Close Export Preview">&times;</button>
+      </div>
+    </div>
+
+    <div class="export-modal-body">
+      <aside id="export-theme-gallery" class="theme-gallery" aria-label="Export Themes"></aside>
+      <div class="export-stage">
+        <div id="export-preview-status" class="export-preview-status" role="status" hidden></div>
+        <iframe
+          id="export-preview-frame"
+          class="export-preview-frame"
+          sandbox="allow-scripts"
+          aria-label="Exported Meeting Notes preview"
+        ></iframe>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="lightbox-dialog" class="modal-dialog lightbox-dialog" closedby="any" aria-labelledby="lightbox-caption">
+    <div class="modal-header">
+      <h2 id="lightbox-caption" class="modal-title">Screenshot</h2>
+      <button type="button" class="icon-btn modal-close-btn" data-close-dialog="lightbox-dialog" aria-label="Close Screenshot">&times;</button>
+    </div>
+    <div class="lightbox-body">
+      <img id="lightbox-img" src="" alt="">
+    </div>
+  </dialog>
+
+  <dialog id="obsidian-dialog" class="modal-dialog obsidian-dialog" closedby="any" aria-labelledby="obsidian-dialog-title">
+    <div class="modal-header">
+      <div>
+        <h2 id="obsidian-dialog-title" class="modal-title">Export to Obsidian</h2>
+        <p class="modal-subtitle">Export Meeting Notes, Screenshots, and distilled Meeting Chat FAQ into an Obsidian vault folder.</p>
+      </div>
+      <button type="button" class="icon-btn modal-close-btn" data-close-dialog="obsidian-dialog" aria-label="Close Export to Obsidian">&times;</button>
+    </div>
+
+    <div class="modal-body obsidian-form">
+      <div class="field-group">
+        <label class="field-label" for="obsidian-vault-path">Obsidian Vault Path</label>
+        <div class="obsidian-path-row">
+          <input type="text" id="obsidian-vault-path" class="field-control" placeholder="/path/to/Obsidian/Vault">
+          <button type="button" id="obsidian-browse-btn" class="secondary-btn compact-btn">Browse...</button>
+        </div>
+      </div>
+
+      <div class="field-group">
+        <label class="field-label" for="obsidian-prefix-input">Screenshot filename prefix</label>
+        <input type="text" id="obsidian-prefix-input" class="field-control" value="screenshot" placeholder="screenshot">
+      </div>
+
+      <div id="obsidian-status" class="obsidian-status" role="status" aria-live="polite" hidden></div>
+      <div id="obsidian-warning" class="obsidian-warning" role="alert" hidden></div>
+
+      <div id="obsidian-faq-group" class="field-group" hidden>
+        <label class="field-label" for="obsidian-faq-input">Distilled Meeting Chat FAQ (editable)</label>
+        <textarea id="obsidian-faq-input" class="field-control obsidian-faq-textarea" rows="6"></textarea>
+      </div>
+    </div>
+
+    <div class="modal-footer obsidian-footer">
+      <button type="button" id="obsidian-cancel-btn" class="ghost-btn" hidden>Cancel</button>
+      <div class="obsidian-footer-actions">
+        <button type="button" id="obsidian-prepare-btn" class="secondary-btn">Prepare Obsidian Export</button>
+        <button type="button" id="obsidian-confirm-btn" class="primary-btn compact-btn" hidden>Confirm &amp; Export to Obsidian</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

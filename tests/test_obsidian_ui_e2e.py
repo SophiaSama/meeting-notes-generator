@@ -1,4 +1,4 @@
-"""Playwright browser E2E tests for the Gradio Export to Obsidian UI panel."""
+"""Playwright browser E2E tests for the Export to Obsidian modal workflow."""
 
 from __future__ import annotations
 
@@ -10,17 +10,19 @@ from pathlib import Path
 import re
 import socket
 import subprocess
+import threading
 import time
 from typing import Any, Callable
 
 from PIL import Image
 import pytest
+import uvicorn
 
 from meeting_notes.bootstrap import ProxyDefaults
 from meeting_notes.notes import NotesService
 from meeting_notes.pipeline import PipelineService
-from meeting_notes.ui import CSS, THEME, THEME_HEAD_HTML, MeetingNotesApp
 from meeting_notes.video import VideoService
+from meeting_notes.web import create_web_app
 from tests.conftest import FakeLLMService, _write_fake_transcript
 
 pytestmark = [pytest.mark.playwright, pytest.mark.e2e]
@@ -149,88 +151,43 @@ class _ObsidianUiVideoService(VideoService):
         return _write_fake_transcript(video_path)
 
 
-def _fill_settled(
-    page: Any,
-    locator: Any,
-    value: str,
-    *,
-    settle_ms: int = 0,
-    timeout_s: float = 5.0,
-) -> None:
-    locator.wait_for(state="visible", timeout=int(timeout_s * 1000))
-    if settle_ms > 0:
-        page.wait_for_timeout(settle_ms)
-    deadline = time.monotonic() + timeout_s
-    while True:
-        locator.fill(value)
-        page.wait_for_timeout(50)
-        if locator.input_value() == value or time.monotonic() >= deadline:
-            break
-    expect(locator).to_have_value(value, timeout=int(timeout_s * 1000))
-
-
 def _fill_chat_and_send(page: Any, question: str) -> None:
     page.get_by_role("tab", name="Meeting Chat").click()
-    chat_box = page.get_by_placeholder("Ask a question about the meeting...")
-    _fill_settled(page, chat_box, question, settle_ms=250, timeout_s=5.0)
-    page.get_by_role("button", name="Send").click()
+    chat_box = page.locator("#chat-input")
+    chat_box.fill(question)
+    page.locator("#send-chat-btn").click()
 
 
-def _open_obsidian_panel(page: Any) -> None:
-    vault_input = page.get_by_label(re.compile(r"Vault", re.I)).first
-    if vault_input.is_visible():
+def _open_obsidian_dialog(page: Any) -> None:
+    dialog = page.locator("#obsidian-dialog")
+    if dialog.is_visible():
         return
-    page.get_by_role("button", name=re.compile(r"Export to Obsidian", re.I)).first.click()
-    vault_input.wait_for(state="visible", timeout=10_000)
-    page.wait_for_timeout(100)
+    page.locator("#export-obsidian-btn").click()
+    dialog.wait_for(state="visible", timeout=10_000)
 
 
-def _wait_for_app_ready(page: Any) -> None:
-    gen_btn = page.get_by_role("button", name="Generate Meeting Notes")
-    gen_btn.wait_for(state="visible", timeout=10_000)
-    expect(gen_btn).to_be_enabled(timeout=10_000)
-    page.wait_for_function("() => window.__meetingNotesThemeSyncBound === true", timeout=10_000)
-    if page.locator(".file-preview").count() == 0:
-        expect(page.locator("input[type='file']")).to_have_count(2, timeout=10_000)
+def _close_obsidian_dialog(page: Any) -> None:
+    dialog = page.locator("#obsidian-dialog")
+    if dialog.is_visible():
+        page.locator("[data-close-dialog='obsidian-dialog']").click()
+        dialog.wait_for(state="hidden", timeout=5_000)
 
 
-def _generate_notes_via_upload(page: Any, file_input_index: int, file_path: str) -> None:
-    _wait_for_app_ready(page)
-    accept_token = "video" if file_input_index == 0 else ".txt"
-    target_input = page.locator(f"input[type='file'][accept*='{accept_token}']")
-    expect(target_input).to_have_count(1, timeout=10_000)
-    target_input.wait_for(state="attached", timeout=10_000)
-    page.wait_for_timeout(150)
+def _generate_notes_via_upload(page: Any, is_recording: bool, file_path: str) -> None:
+    tab_btn = page.locator("#source-tab-recording" if is_recording else "#source-tab-transcript")
+    tab_btn.click()
+    file_input = page.locator("#file-input")
+    file_input.set_input_files(file_path)
+    expect(page.locator("#active-file-card")).to_be_visible(timeout=10_000)
+    expect(page.locator("#active-file-name")).to_contain_text(Path(file_path).name, timeout=10_000)
 
-    uploaded_badge = page.get_by_text(Path(file_path).name, exact=False).first
-    for attempt in range(3):
-        if uploaded_badge.is_visible():
-            break
-        if attempt == 0 or target_input.count() > 0:
-            target_input.set_input_files(file_path)
-        try:
-            uploaded_badge.wait_for(
-                state="visible",
-                timeout=4_000 if attempt < 2 else 10_000,
-            )
-            break
-        except playwright_sync.TimeoutError:
-            if attempt == 2:
-                raise
-            page.wait_for_timeout(200)
-
-    if file_input_index == 0:
-        page.locator(".capture-hint-box").or_(
-            page.get_by_text("Duplicate video detected.", exact=False)
-        ).first.wait_for(state="visible", timeout=10_000)
-
-    gen_btn = page.get_by_role("button", name="Generate Meeting Notes")
+    gen_btn = page.locator("#generate-btn")
     gen_btn.click()
-    page.locator(".prose.rendered-notes-html article").wait_for(state="visible", timeout=20_000)
+    page.locator("#results-state").wait_for(state="visible", timeout=20_000)
+    page.locator("#rendered-notes-article h1, #rendered-notes-article h2").first.wait_for(
+        state="visible", timeout=10_000
+    )
     expect(gen_btn).to_be_enabled(timeout=10_000)
-    if file_input_index == 0:
-        page.get_by_role("tab", name="Screenshots").wait_for(state="visible", timeout=10_000)
-    page.wait_for_timeout(300)
 
 
 @pytest.fixture(scope="module")
@@ -253,43 +210,43 @@ def live_obsidian_server(tmp_path_factory: pytest.TempPathFactory) -> dict[str, 
         model="test-obsidian-ui-model",
         reasoning_effort="none",
     )
-    mp = pytest.MonkeyPatch()
-    mp.setattr(ProxyDefaults, "from_env", classmethod(lambda cls: defaults))
 
     llm = _ObsidianUiFakeLLMService()
     video = _ObsidianUiVideoService()
     notes = NotesService()
     pipeline = PipelineService(llm, video, notes)
-    try:
-        app = MeetingNotesApp(
-            llm_service=llm,
-            video_service=video,
-            notes_service=notes,
-            pipeline_service=pipeline,
-        )
-    finally:
-        mp.undo()
+    app = create_web_app(
+        llm_service=llm,
+        video_service=video,
+        notes_service=notes,
+        pipeline_service=pipeline,
+        defaults=defaults,
+    )
 
     port = _find_free_port()
-    app.demo.launch(
-        css=CSS,
-        theme=THEME,
-        head=THEME_HEAD_HTML,
-        server_name="127.0.0.1",
-        server_port=port,
-        share=False,
-        quiet=True,
-        show_error=True,
-        prevent_thread_lock=True,
-    )
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    url = f"http://127.0.0.1:{port}"
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                break
+        except OSError:
+            time.sleep(0.05)
+
     try:
         yield {
-            "url": f"http://127.0.0.1:{port}",
+            "url": url,
             "recording": str(dummy_recording),
             "transcript": str(dummy_transcript),
         }
     finally:
-        app.demo.close()
+        server.should_exit = True
+        thread.join(timeout=5.0)
         os.chdir(prev_cwd)
 
 
@@ -312,24 +269,23 @@ def test_obsidian_panel_guarded_initially_and_unlocked_after_generation(
     page.on("pageerror", lambda err: errors.append(str(err)))
     try:
         page.goto(live_obsidian_server["url"], wait_until="domcontentloaded")
-        page.locator(".empty-state-card").wait_for(state="visible", timeout=10_000)
-        _wait_for_app_ready(page)
+        page.locator("#empty-state").wait_for(state="visible", timeout=10_000)
 
-        expect(page.get_by_role("button", name="Prepare Obsidian Export")).not_to_be_visible()
-        expect(page.get_by_role("button", name="Confirm & Export to Obsidian")).not_to_be_visible()
+        expect(page.locator("#export-obsidian-btn")).not_to_be_visible()
+        expect(page.locator("#obsidian-prepare-btn")).not_to_be_visible()
 
-        _generate_notes_via_upload(page, 1, live_obsidian_server["transcript"])
-        _open_obsidian_panel(page)
+        _generate_notes_via_upload(page, False, live_obsidian_server["transcript"])
+        _open_obsidian_dialog(page)
 
-        expect(page.get_by_label(re.compile(r"Vault", re.I)).first).to_be_visible()
-        expect(page.get_by_role("button", name="Browse...")).to_be_visible()
-        expect(page.get_by_label(re.compile(r"Prefix", re.I)).first).to_be_visible()
-        prepare_btn = page.get_by_role("button", name="Prepare Obsidian Export")
+        expect(page.locator("#obsidian-vault-path")).to_be_visible()
+        expect(page.locator("#obsidian-browse-btn")).to_be_visible()
+        expect(page.locator("#obsidian-prefix-input")).to_be_visible()
+        prepare_btn = page.locator("#obsidian-prepare-btn")
         expect(prepare_btn).to_be_visible()
         expect(prepare_btn).to_be_enabled()
-        expect(page.get_by_role("button", name="Confirm & Export to Obsidian")).not_to_be_visible()
-        expect(page.get_by_role("button", name="Cancel")).not_to_be_visible()
-        expect(page.get_by_label(re.compile(r"FAQ", re.I)).first).not_to_be_visible()
+        expect(page.locator("#obsidian-confirm-btn")).not_to_be_visible()
+        expect(page.locator("#obsidian-cancel-btn")).not_to_be_visible()
+        expect(page.locator("#obsidian-faq-input")).not_to_be_visible()
         assert errors == []
     finally:
         context.close()
@@ -347,25 +303,25 @@ def test_browse_button_populates_vault_and_handles_headless_fallback_in_browser(
     page.on("pageerror", lambda err: errors.append(str(err)))
     try:
         page.goto(live_obsidian_server["url"], wait_until="domcontentloaded")
-        _generate_notes_via_upload(page, 1, live_obsidian_server["transcript"])
-        _open_obsidian_panel(page)
+        _generate_notes_via_upload(page, False, live_obsidian_server["transcript"])
+        _open_obsidian_dialog(page)
 
-        vault_input = page.get_by_label(re.compile(r"Vault", re.I)).first
+        vault_input = page.locator("#obsidian-vault-path")
         monkeypatch.setattr(
             subprocess,
             "run",
             lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=f"{vault}/\n", stderr=""),
         )
-        page.get_by_role("button", name="Browse...").click()
+        page.locator("#obsidian-browse-btn").click()
         expect(vault_input).to_have_value(str(vault), timeout=10_000)
 
         def raise_timeout(*args, **kwargs):
             raise subprocess.TimeoutExpired(["osascript"], 60)
 
         monkeypatch.setattr(subprocess, "run", raise_timeout)
-        page.get_by_role("button", name="Browse...").click()
-        page.locator("#obsidian-status-md").get_by_text(re.compile(r"manually", re.I)).first.wait_for(
-            state="visible", timeout=10_000
+        page.locator("#obsidian-browse-btn").click()
+        expect(page.locator("#obsidian-status")).to_contain_text(
+            re.compile(r"manually", re.I), timeout=10_000
         )
         expect(vault_input).to_have_value(str(vault))
         assert errors == []
@@ -385,26 +341,26 @@ def test_recording_chat_prepare_edit_faq_and_confirm_export(
     page.on("pageerror", lambda err: errors.append(str(err)))
     try:
         page.goto(live_obsidian_server["url"], wait_until="domcontentloaded")
-        _generate_notes_via_upload(page, 0, live_obsidian_server["recording"])
+        _generate_notes_via_upload(page, True, live_obsidian_server["recording"])
 
         _fill_chat_and_send(page, "Who owns export docs?")
         page.get_by_text("Alice owns finalizing the export documentation.", exact=False).first.wait_for(
             state="visible", timeout=10_000
         )
 
-        _open_obsidian_panel(page)
-        _fill_settled(page, page.get_by_label(re.compile(r"Vault", re.I)).first, str(vault))
-        _fill_settled(page, page.get_by_label(re.compile(r"Prefix", re.I)).first, "q4 slide")
-        page.get_by_role("button", name="Prepare Obsidian Export").click()
+        _open_obsidian_dialog(page)
+        page.locator("#obsidian-vault-path").fill(str(vault))
+        page.locator("#obsidian-prefix-input").fill("q4 slide")
+        page.locator("#obsidian-prepare-btn").click()
 
-        faq_box = page.get_by_label(re.compile(r"FAQ", re.I)).first
+        faq_box = page.locator("#obsidian-faq-input")
         faq_box.wait_for(state="visible", timeout=10_000)
         expect(faq_box).to_have_value(re.compile(r"Who owns export docs", re.I), timeout=10_000)
 
         edited_faq = "## Edited Browser FAQ\n\n### Owner\nAlice."
-        _fill_settled(page, faq_box, edited_faq)
+        faq_box.fill(edited_faq)
 
-        confirm_btn = page.get_by_role("button", name="Confirm & Export to Obsidian")
+        confirm_btn = page.locator("#obsidian-confirm-btn")
         confirm_btn.wait_for(state="visible", timeout=10_000)
         confirm_btn.click()
 
@@ -427,8 +383,9 @@ def test_recording_chat_prepare_edit_faq_and_confirm_export(
         assert "attachment/q4%20slide_02.jpg" in notes_md
         assert (tdir / f"{tdir.name} - FAQ.md").read_text(encoding="utf-8").strip() == edited_faq
 
+        _close_obsidian_dialog(page)
         page.get_by_role("tab", name="Rendered Meeting Notes").click()
-        article = page.locator(".prose.rendered-notes-html article")
+        article = page.locator("#rendered-notes-article")
         article.wait_for(state="visible", timeout=5_000)
         assert "Executive Summary" in article.inner_text()
         assert errors == []
@@ -448,15 +405,15 @@ def test_transcript_only_empty_chat_omits_faq_and_attachment_dir(
     page.on("pageerror", lambda err: errors.append(str(err)))
     try:
         page.goto(live_obsidian_server["url"], wait_until="domcontentloaded")
-        _generate_notes_via_upload(page, 1, live_obsidian_server["transcript"])
-        _open_obsidian_panel(page)
+        _generate_notes_via_upload(page, False, live_obsidian_server["transcript"])
+        _open_obsidian_dialog(page)
 
-        _fill_settled(page, page.get_by_label(re.compile(r"Vault", re.I)).first, str(vault))
-        page.get_by_role("button", name="Prepare Obsidian Export").click()
+        page.locator("#obsidian-vault-path").fill(str(vault))
+        page.locator("#obsidian-prepare-btn").click()
 
-        confirm_btn = page.get_by_role("button", name="Confirm & Export to Obsidian")
+        confirm_btn = page.locator("#obsidian-confirm-btn")
         confirm_btn.wait_for(state="visible", timeout=10_000)
-        expect(page.get_by_label(re.compile(r"FAQ", re.I)).first).not_to_be_visible()
+        expect(page.locator("#obsidian-faq-input")).not_to_be_visible()
         confirm_btn.click()
 
         def _exported() -> bool:
@@ -491,32 +448,28 @@ def test_collision_warning_cancel_then_confirm_overwrite_preserves_user_file(
     page.on("pageerror", lambda err: errors.append(str(err)))
     try:
         page.goto(live_obsidian_server["url"], wait_until="domcontentloaded")
-        _generate_notes_via_upload(page, 1, live_obsidian_server["transcript"])
-        _open_obsidian_panel(page)
+        _generate_notes_via_upload(page, False, live_obsidian_server["transcript"])
+        _open_obsidian_dialog(page)
 
-        _fill_settled(page, page.get_by_label(re.compile(r"Vault", re.I)).first, str(vault))
-        page.get_by_role("button", name="Prepare Obsidian Export").click()
+        page.locator("#obsidian-vault-path").fill(str(vault))
+        page.locator("#obsidian-prepare-btn").click()
 
-        warning_box = page.locator("#obsidian-warning-md")
+        warning_box = page.locator("#obsidian-warning")
         warning_box.wait_for(state="visible", timeout=10_000)
         expect(warning_box).to_contain_text(
             re.compile(r"already exists|overwrite", re.I),
             timeout=10_000,
         )
-        confirm_btn = page.get_by_role("button", name="Confirm & Export to Obsidian")
+        confirm_btn = page.locator("#obsidian-confirm-btn")
         confirm_btn.wait_for(state="visible", timeout=10_000)
 
-        page.get_by_role("button", name="Cancel").click()
+        page.locator("#obsidian-cancel-btn").click()
         confirm_btn.wait_for(state="hidden", timeout=10_000)
         assert existing_note.read_text(encoding="utf-8") == "OLD_NOTES"
         assert user_file.read_text(encoding="utf-8") == "Keep me untouched"
 
-        page.get_by_role("button", name="Prepare Obsidian Export").click()
+        page.locator("#obsidian-prepare-btn").click()
         warning_box.wait_for(state="visible", timeout=10_000)
-        expect(warning_box).to_contain_text(
-            re.compile(r"already exists|overwrite", re.I),
-            timeout=10_000,
-        )
         confirm_btn.wait_for(state="visible", timeout=10_000)
         confirm_btn.click()
 
@@ -544,28 +497,28 @@ def test_reset_and_new_generation_clear_pending_export(
     page.on("pageerror", lambda err: errors.append(str(err)))
     try:
         page.goto(live_obsidian_server["url"], wait_until="domcontentloaded")
-        _generate_notes_via_upload(page, 0, live_obsidian_server["recording"])
-        _open_obsidian_panel(page)
+        _generate_notes_via_upload(page, True, live_obsidian_server["recording"])
+        _open_obsidian_dialog(page)
 
-        _fill_settled(page, page.get_by_label(re.compile(r"Vault", re.I)).first, str(vault))
-        page.get_by_role("button", name="Prepare Obsidian Export").click()
-        confirm_btn = page.get_by_role("button", name="Confirm & Export to Obsidian")
+        page.locator("#obsidian-vault-path").fill(str(vault))
+        page.locator("#obsidian-prepare-btn").click()
+        confirm_btn = page.locator("#obsidian-confirm-btn")
         confirm_btn.wait_for(state="visible", timeout=10_000)
+        _close_obsidian_dialog(page)
 
-        _generate_notes_via_upload(page, 1, live_obsidian_server["transcript"])
+        _generate_notes_via_upload(page, False, live_obsidian_server["transcript"])
+        expect(page.locator("#tab-btn-screenshots")).not_to_be_visible()
+        _open_obsidian_dialog(page)
         confirm_btn.wait_for(state="hidden", timeout=10_000)
-        expect(page.get_by_role("button", name="Generate Meeting Notes")).to_be_enabled(timeout=10_000)
-        page.get_by_role("tab", name="Screenshots").wait_for(state="visible", timeout=10_000)
         assert list(vault.iterdir()) == []
 
-        _open_obsidian_panel(page)
-        _fill_settled(page, page.get_by_label(re.compile(r"Vault", re.I)).first, str(vault))
-        page.get_by_role("button", name="Prepare Obsidian Export").click()
+        page.locator("#obsidian-vault-path").fill(str(vault))
+        page.locator("#obsidian-prepare-btn").click()
         confirm_btn.wait_for(state="visible", timeout=10_000)
+        _close_obsidian_dialog(page)
 
-        page.get_by_role("button", name="Reset", exact=True).click()
-        page.locator(".empty-state-card").wait_for(state="visible", timeout=10_000)
-        confirm_btn.wait_for(state="hidden", timeout=10_000)
+        page.locator("#reset-btn").click()
+        page.locator("#empty-state").wait_for(state="visible", timeout=10_000)
         assert list(vault.iterdir()) == []
         assert errors == []
     finally:

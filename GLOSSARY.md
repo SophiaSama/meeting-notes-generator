@@ -28,6 +28,14 @@ _Avoid_: Minutes, summary, report, output
 The chosen shape of the Meeting Notes (e.g. Executive Summary, Action Items Focus).
 _Avoid_: Format, template
 
+**Export Theme**:
+The artistic visual styling applied only to exported HTML Meeting Notes and their Export Preview, distinct from Notes Style and the main workspace's light/dark mode.
+_Avoid_: Visual Theme, skin, template
+
+**Export Preview**:
+The live view of the standalone HTML Meeting Notes document where the user switches Export Theme and light/dark mode before downloading.
+_Avoid_: HTML preview
+
 **Meeting Chat**:
 The question-and-answer conversation grounded in one meeting's Meeting Notes and Transcript.
 _Avoid_: Chatbot, Q&A bot

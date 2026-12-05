@@ -1,20 +1,20 @@
-"""Art-style visual themes shared by the live UI and exported HTML notes.
+"""Art-style Export Themes used exclusively by Export Preview and exported HTML notes.
 
 Themes are "inspired by" named art styles: palettes, typography and simple CSS
 motifs only. No characters, logos or copyrighted artwork are used.
 
 Every theme ships a dedicated light *and* dark palette; the dark palette is
 designed per style (e.g. a moonlit ink wash, a night-forest meadow) rather than
-derived by inverting the light one.
+derived by inverting the light one. The main workspace UI intentionally does
+not apply these themes (see docs/adr/0003-export-only-art-themes.md).
 """
 
-import re
 from dataclasses import dataclass
+from typing import Any
 
 DEFAULT_THEME = "default"
 THEME_ATTR = "data-art-theme"
 MODE_ATTR = "data-mode"
-THEME_STORAGE_KEY = "meeting-notes-art-theme"
 
 
 @dataclass(frozen=True)
@@ -222,92 +222,41 @@ def theme_choices() -> list[tuple[str, str]]:
     return [(t.label, t.id) for t in THEMES.values()]
 
 
+def theme_catalog() -> list[dict[str, Any]]:
+    """Return JSON-serializable Export Theme metadata for Export Preview swatches."""
+    return [
+        {
+            "id": t.id,
+            "label": t.label,
+            "description": t.description,
+            "radius": t.radius,
+            "light": {
+                "bg": t.light.bg,
+                "surface": t.light.surface,
+                "fg": t.light.fg,
+                "muted": t.light.muted,
+                "accent": t.light.accent,
+                "on_accent": t.light.on_accent,
+                "border": t.light.border,
+                "heading": t.light.heading,
+            },
+            "dark": {
+                "bg": t.dark.bg,
+                "surface": t.dark.surface,
+                "fg": t.dark.fg,
+                "muted": t.dark.muted,
+                "accent": t.dark.accent,
+                "on_accent": t.dark.on_accent,
+                "border": t.dark.border,
+                "heading": t.dark.heading,
+            },
+        }
+        for t in THEMES.values()
+    ]
+
+
 def get_theme(theme_id: str | None) -> ArtTheme:
     return THEMES.get(theme_id or DEFAULT_THEME, THEMES[DEFAULT_THEME])
-
-
-# --------------------------------------------------------------------------- #
-# Live Gradio UI
-# --------------------------------------------------------------------------- #
-def _ui_vars(t: ArtTheme, p: Palette) -> str:
-    return f"""
-  --body-background-fill: {p.bg};
-  --background-fill-primary: {p.surface};
-  --background-fill-secondary: {p.bg};
-  --block-background-fill: {p.surface};
-  --panel-background-fill: {p.surface};
-  --input-background-fill: {p.bg};
-  --input-background-fill-focus: {p.bg};
-  --body-text-color: {p.fg};
-  --body-text-color-subdued: {p.muted};
-  --block-title-text-color: {p.heading};
-  --block-label-text-color: {p.muted};
-  --block-info-text-color: {p.muted};
-  --input-placeholder-color: {p.muted};
-  --border-color-primary: {p.border};
-  --block-border-color: {p.border};
-  --input-border-color: {p.border};
-  --button-secondary-background-fill: {p.surface};
-  --button-secondary-background-fill-hover: {p.bg};
-  --button-secondary-text-color: {p.fg};
-  --button-secondary-border-color: {p.border};
-  --color-accent: {p.accent};
-  --color-accent-soft: {p.surface};
-  --button-primary-background-fill: {p.accent};
-  --button-primary-background-fill-hover: {p.accent};
-  --button-primary-text-color: {p.on_accent};
-  --button-primary-border-color: {p.accent};
-  --button-primary-border-color-hover: {p.accent};
-  --block-radius: {t.radius};
-  --button-large-radius: {t.radius};
-  --button-small-radius: {t.radius};
-  --font: {t.font};
-  --text-sm: 15px;
-  --text-md: 17px;
-  --text-lg: 19px;
-  --block-title-text-weight: 600;
-  --block-label-text-weight: 600;
-  font-family: {t.font};"""
-
-
-def _ui_block(t: ArtTheme) -> str:
-    a = f'[{THEME_ATTR}="{t.id}"]'
-    out = []
-    for mode, p in (("light", t.light), ("dark", t.dark)):
-        if mode == "light":
-            roots = f"body{a}, body{a} .gradio-container"
-            scope = f"body{a}"
-        else:
-            roots = f"html.dark{a}, body.dark{a}, html.dark{a} body, body.dark{a} .gradio-container"
-            scope = f"html.dark{a} body, body.dark{a}"
-        out.append(f"{roots} {{{_ui_vars(t, p)}\n}}")
-        body_sel = f"body{a}" if mode == "light" else f"html.dark{a} body, body.dark{a}"
-        out.append(f"{body_sel} {{ background-color: {p.bg}; }}")
-        gc = (
-            f"body{a} .gradio-container"
-            if mode == "light"
-            else f"html.dark{a} .gradio-container, body.dark{a} .gradio-container"
-        )
-        out.append(
-            f"{gc} {{ background-image: {p.image}; background-attachment: fixed; }}"
-        )
-        heads = ", ".join(f"{scope} {h}" for h in ("h1", "h2", "h3"))
-        out.append(f"{heads} {{ color: {p.heading}; font-weight: 700; }}")
-        # Thin display faces (Cormorant, Mincho...) read poorly at default weight/size.
-        text = ", ".join(
-            f"{gc} {s}"
-            for s in ("p", "li", "label", "span", "input", "textarea", "button", "select")
-        )
-        out.append(f"{text} {{ font-family: {t.font}; font-weight: 500; }}")
-        out.append(f"{gc} {{ font-size: 17px; line-height: 1.6; }}")
-    return "\n".join(out) + "\n"
-
-
-def build_ui_css() -> str:
-    """CSS for the live Gradio UI. Themes activate via [data-art-theme] and `.dark`."""
-    return FONT_IMPORT + "\n".join(
-        _ui_block(t) for t in THEMES.values() if t.id != DEFAULT_THEME
-    )
 
 
 # --------------------------------------------------------------------------- #
@@ -360,6 +309,17 @@ def build_export_css() -> str:
     .screenshot figcaption { font-size: 12px; color: var(--muted); padding: 6px 12px;
                              background: var(--surface); }
     p { margin-bottom: .75rem; }
+    code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .9em;
+           padding: 1px 5px; border-radius: 4px; background: var(--surface); }
+    .table-wrapper { overflow: auto; max-inline-size: 100%; max-block-size: min(520px, 70vh);
+                     margin: 1.25rem 0; border: 1px solid var(--border);
+                     border-radius: var(--radius); background: var(--bg); }
+    table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 14px; line-height: 1.55; }
+    thead { position: sticky; inset-block-start: 0; z-index: 1; }
+    thead th { background: var(--surface); color: var(--heading); font-weight: 600;
+               text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--border); }
+    tbody td { padding: 10px 14px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    tbody tr:last-child td { border-bottom: none; }
     .theme-picker { float: right; font-size: 12px; display: flex; gap: 6px; }
     .theme-picker select { font: inherit; color: var(--fg); background: var(--surface);
                            border: 1px solid var(--muted); border-radius: var(--radius); }
@@ -387,38 +347,3 @@ def build_export_picker_html(selected: str) -> str:
         '<option value="light">Light</option><option value="dark">Dark</option></select>'
         "</div>"
     )
-
-
-def to_embedded_html(doc: str) -> str:
-    """Turn an exported notes document into a fragment safe to drop into the live UI.
-
-    The standalone export carries its own <style> (global ``body``/``h1``/``select``
-    rules), a theme/mode picker and a full document shell. Injected verbatim into a
-    ``gr.HTML`` those leak into the app, so keep only the body content minus the picker;
-    the live theme styles it via ``.rendered-notes-html`` rules.
-    """
-    if not doc or "<body" not in doc:
-        return doc
-    body = re.sub(r"^.*?<body[^>]*>", "", doc, count=1, flags=re.S)
-    body = re.sub(r"</body>.*$", "", body, count=1, flags=re.S)
-    body = re.sub(r'<div class="theme-picker">.*?</select></div>', "", body, count=1, flags=re.S)
-    return body.strip()
-
-
-# Applies a theme id to <body>/<html> and remembers it in localStorage.
-APPLY_THEME_JS = f"""(id) => {{
-    const theme = id || 'default';
-    document.body.setAttribute('{THEME_ATTR}', theme);
-    document.documentElement.setAttribute('{THEME_ATTR}', theme);
-    try {{ localStorage.setItem('{THEME_STORAGE_KEY}', theme); }} catch (e) {{}}
-    return theme;
-}}"""
-
-# Restores the saved theme on page load and syncs the dropdown value.
-RESTORE_THEME_JS = f"""() => {{
-    let theme = 'default';
-    try {{ theme = localStorage.getItem('{THEME_STORAGE_KEY}') || 'default'; }} catch (e) {{}}
-    document.body.setAttribute('{THEME_ATTR}', theme);
-    document.documentElement.setAttribute('{THEME_ATTR}', theme);
-    return theme;
-}}"""
