@@ -1,15 +1,17 @@
-"""Seam and UI lifecycle tests for Meeting Q&A Chatbot (Ticket 03: Chat Session Lifecycle Controls)."""
+"""Seam and lifecycle tests for Meeting Chat via FastAPI web session endpoints."""
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
+from typing import Any
 
-import gradio as gr
+from fastapi.testclient import TestClient
 import pytest
 
 from meeting_notes.pipeline import PipelineService
-from meeting_notes.ui import MeetingNotesApp
+from meeting_notes.web import create_web_app
 
 PROXY_ARGS = dict(
     base_url="http://localhost:4000",
@@ -32,14 +34,61 @@ def _all_messages_text(messages: list[dict]) -> str:
     return "\n".join(_content_text_blob(m.get("content", "")) for m in messages)
 
 
+def _parse_sse_events(client: TestClient, session_id: str, job_id: str) -> list[tuple[str, dict[str, Any]]]:
+    raw = client.get(f"/api/sessions/{session_id}/jobs/{job_id}/events").text
+    events: list[tuple[str, dict[str, Any]]] = []
+    event_name = "message"
+    data_lines: list[str] = []
+    for line in raw.splitlines():
+        if line.startswith("event:"):
+            event_name = line.split(":", 1)[1].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line.split(":", 1)[1].strip())
+        elif line == "" and data_lines:
+            events.append((event_name, json.loads("\n".join(data_lines))))
+            event_name = "message"
+            data_lines = []
+    return events
+
+
+def _upload_and_generate(
+    client: TestClient,
+    session_id: str,
+    file_path: Path,
+    *,
+    interval_seconds: int = 30,
+    max_frames: int = 8,
+    notes_style: str = "Executive Summary",
+    output_language: str = "English",
+) -> list[tuple[str, dict[str, Any]]]:
+    with file_path.open("rb") as fh:
+        up = client.post(
+            f"/api/sessions/{session_id}/upload",
+            files={"file": (file_path.name, fh, "application/octet-stream")},
+            data={"kind": "auto"},
+        )
+    assert up.status_code == 200
+    gen = client.post(
+        f"/api/sessions/{session_id}/generate",
+        json={
+            **PROXY_ARGS,
+            "interval_seconds": interval_seconds,
+            "max_frames": max_frames,
+            "notes_style": notes_style,
+            "output_language": output_language,
+        },
+    )
+    assert gen.status_code == 202
+    return _parse_sse_events(client, session_id, gen.json()["job_id"])
+
+
 @pytest.mark.e2e
 def test_consecutive_generations_replace_context_and_clear_chat_with_zero_bleed(
     pipeline: PipelineService, tmp_path: Path
 ):
-    """Running Generate Meeting Notes on Meeting A then Meeting B replaces meeting_context,
-    clears prior chat history, and ensures subsequent queries only contain Meeting B evidence.
-    """
-    app = MeetingNotesApp(pipeline_service=pipeline)
+    """Generating Meeting A then Meeting B replaces context, clears chat history, and prevents bleed."""
+    client = TestClient(create_web_app(pipeline_service=pipeline))
+    sid = client.post("/api/sessions").json()["session_id"]
 
     transcript_a = tmp_path / "meeting_alpha.transcript.txt"
     transcript_a.write_text(
@@ -65,139 +114,33 @@ def test_consecutive_generations_replace_context_and_clear_chat_with_zero_bleed(
 
     pipeline.llm_service.call_llm = fake_call_llm
 
-    # 1. Generate notes for Meeting A via UI callback.
-    (
-        _thumbs_a,
-        notes_a,
-        _html_a,
-        _out_a,
-        ctx_a,
-        chat_hist_a,
-        chat_in_a,
-        empty_up_a,
-        results_up_a,
-        error_up_a,
-        starter_up_a,
-        _stage_progress_u,
-        versions_a,
-        active_id_a,
-        histories_a,
-        statuses_a,
-        selector_up_a,
-        budget_up_a,
-    ) = app._on_generate_click(
-        None,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        interval_seconds=30,
-        max_frames=8,
-        notes_style="Executive Summary",
-        output_language="English",
-        transcript_file=str(transcript_a),
-    )
+    events_a = _upload_and_generate(client, sid, transcript_a)
+    complete_a = next(data for name, data in events_a if name == "complete")
+    assert "Project Phoenix" in complete_a["notes_markdown"]
+    assert complete_a["has_screenshots"] is False
+    assert len(complete_a["versions"]) == 1
+    assert complete_a["active_generation_id"]
+    assert complete_a["budget_status"]
 
-    assert "Project Phoenix" in notes_a
-    assert ctx_a is not None
-    assert "Project Phoenix" in ctx_a["markdown_notes"]
-    assert "Project Phoenix" in ctx_a["transcript_evidence"]
-    assert chat_hist_a == []
-    assert chat_in_a == {"text": "", "files": []}
-    assert empty_up_a.get("visible") is False
-    assert results_up_a.get("visible") is True
-    assert error_up_a.get("visible") is False
-    assert starter_up_a.get("visible") is True
-    assert len(versions_a) == 1
-    assert active_id_a == ctx_a["generation_id"]
-    assert selector_up_a.get("visible") is True
-    assert budget_up_a.get("visible") is True
+    chat_a = client.post(
+        f"/api/sessions/{sid}/chat",
+        json={"question": "When does Project Phoenix launch?", "output_language": "English", **PROXY_ARGS},
+    ).json()
+    assert len(chat_a["history"]) == 2
+    assert "October 14" in chat_a["reply"]
 
-    # Ask a question on Meeting A to populate chat history.
-    chat_hist_after_q1, cleared_input, histories_a, statuses_a, _, _ = app._on_chat_submit(
-        "When does Project Phoenix launch?",
-        chat_hist_a,
-        ctx_a,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        output_language="English",
-        meeting_versions=versions_a,
-        active_generation_id=active_id_a,
-        chat_histories=histories_a,
-        qa_budget_statuses=statuses_a,
-    )
-    assert cleared_input == {"text": "", "files": []}
-    assert len(chat_hist_after_q1) == 2
-    assert "October 14" in chat_hist_after_q1[-1]["content"]
+    events_b = _upload_and_generate(client, sid, transcript_b)
+    complete_b = next(data for name, data in events_b if name == "complete")
+    assert "Project Nebula" in complete_b["notes_markdown"]
+    assert "Project Phoenix" not in complete_b["notes_markdown"]
+    assert len(complete_b["versions"]) == 1
 
-    # 2. Generate notes for Meeting B -> replaces context, clears chat history and input.
-    (
-        _thumbs_b,
-        notes_b,
-        _html_b,
-        _out_b,
-        ctx_b,
-        chat_hist_b,
-        chat_in_b,
-        empty_up_b,
-        results_up_b,
-        error_up_b,
-        starter_up_b,
-        _stage_progress_u,
-        versions_b,
-        active_id_b,
-        histories_b,
-        statuses_b,
-        _selector_up_b,
-        _budget_up_b,
-    ) = app._on_generate_click(
-        None,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        interval_seconds=30,
-        max_frames=8,
-        notes_style="Executive Summary",
-        output_language="English",
-        transcript_file=str(transcript_b),
-        meeting_versions=versions_a,
-        active_generation_id=active_id_a,
-        chat_histories=histories_a,
-        qa_budget_statuses=statuses_a,
-    )
-
-    assert "Project Nebula" in notes_b
-    assert ctx_b is not None
-    assert ctx_b is not ctx_a
-    assert len(versions_b) == 1
-    assert active_id_b == ctx_b["generation_id"]
-    assert chat_hist_b == []
-    assert chat_in_b == {"text": "", "files": []}
-    assert empty_up_b.get("visible") is False
-    assert results_up_b.get("visible") is True
-    assert error_up_b.get("visible") is False
-    assert starter_up_b.get("visible") is True
-    assert "Project Nebula" in ctx_b["markdown_notes"]
-    assert "Project Nebula" in ctx_b["transcript_evidence"]
-    assert "Project Phoenix" not in ctx_b["markdown_notes"]
-    assert "Project Phoenix" not in ctx_b["transcript_evidence"]
-
-    # 3. Query against Meeting B's fresh context and cleared history.
-    chat_hist_after_q2, _, _, _, _, _ = app._on_chat_submit(
-        "What is the freeze date and budget?",
-        chat_hist_b,
-        ctx_b,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        output_language="English",
-        meeting_versions=versions_b,
-        active_generation_id=active_id_b,
-        chat_histories=histories_b,
-        qa_budget_statuses=statuses_b,
-    )
-    assert len(chat_hist_after_q2) == 2
-    assert "November 22" in chat_hist_after_q2[-1]["content"]
+    chat_b = client.post(
+        f"/api/sessions/{sid}/chat",
+        json={"question": "What is the freeze date and budget?", "output_language": "English", **PROXY_ARGS},
+    ).json()
+    assert len(chat_b["history"]) == 2
+    assert "November 22" in chat_b["reply"]
 
     qa_call_b = pipeline.llm_service.calls[-1]
     assert qa_call_b["kwargs"]["stage"] == "meeting_qa"
@@ -216,11 +159,10 @@ def test_consecutive_video_runs_replace_frame_ocr_and_transcript_context(
     synthetic_video: Path,
     tmp_path: Path,
 ):
-    """Running pipeline on two distinct video uploads replaces frames_metadata, transcript_evidence,
-    and markdown_notes so subsequent queries only see the second video's OCR and transcript.
-    """
+    """Running pipeline on two distinct video uploads replaces OCR and transcript context."""
     monkeypatch.setenv("LLM_OCR_MODEL", "mistral-document-ai-2505")
-    app = MeetingNotesApp(pipeline_service=pipeline)
+    client = TestClient(create_web_app(pipeline_service=pipeline))
+    sid = client.post("/api/sessions").json()["session_id"]
 
     video_a = tmp_path / "video_alpha.mp4"
     video_a.write_bytes(synthetic_video.read_bytes())
@@ -272,44 +214,19 @@ def test_consecutive_video_runs_replace_frame_ocr_and_transcript_context(
     pipeline.llm_service.call_llm = fake_call_llm
 
     active_video["tag"] = "alpha"
-    gen_a = app._on_generate_click(
-        str(video_a),
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        interval_seconds=2,
-        max_frames=8,
-        notes_style="Executive Summary",
-        output_language="English",
-    )
-    ctx_a = gen_a[4]
-    assert "Alpha Slide: SLA 99.5%" in ctx_a["frames_metadata"][0]["ocr_text"]
+    events_a = _upload_and_generate(client, sid, video_a, interval_seconds=2, max_frames=8)
+    assert any(name == "complete" for name, _ in events_a)
 
     active_video["tag"] = "beta"
-    gen_b = app._on_generate_click(
-        str(video_b),
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        interval_seconds=2,
-        max_frames=8,
-        notes_style="Executive Summary",
-        output_language="English",
-    )
-    ctx_b = gen_b[4]
-    chat_hist_b = gen_b[5]
-    assert chat_hist_b == []
-    assert "Beta Slide: SLA 99.99%" in ctx_b["frames_metadata"][0]["ocr_text"]
+    events_b = _upload_and_generate(client, sid, video_b, interval_seconds=2, max_frames=8)
+    complete_b = next(data for name, data in events_b if name == "complete")
+    assert complete_b["has_screenshots"] is True
 
-    reply, _ = pipeline.query_meeting(
-        "What is the server port and SLA on the slide?",
-        chat_hist_b,
-        ctx_b,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-    )
-    assert "9092" in reply
+    qa = client.post(
+        f"/api/sessions/{sid}/chat",
+        json={"question": "What is the server port and SLA on the slide?", **PROXY_ARGS},
+    ).json()
+    assert "9092" in qa["reply"]
     qa_blob = _all_messages_text(pipeline.llm_service.calls[-1]["messages"])
     assert "Beta Slide: SLA 99.99%" in qa_blob
     assert "Beta server port is 9092" in qa_blob
@@ -318,13 +235,12 @@ def test_consecutive_video_runs_replace_frame_ocr_and_transcript_context(
 
 
 @pytest.mark.e2e
-def test_clear_chat_resets_only_conversation_and_input_while_preserving_context(
+def test_clear_chat_resets_only_conversation_while_preserving_context_and_export(
     pipeline: PipelineService, tmp_path: Path
 ):
-    """Clicking Clear Chat clears chatbot history and question input while keeping
-    meeting_context intact and immediately usable for a fresh line of questioning.
-    """
-    app = MeetingNotesApp(pipeline_service=pipeline)
+    """Clearing chat resets history while keeping Meeting Notes, Export, and context usable."""
+    client = TestClient(create_web_app(pipeline_service=pipeline))
+    sid = client.post("/api/sessions").json()["session_id"]
 
     transcript_path = tmp_path / "design_review.transcript.txt"
     transcript_path.write_text(
@@ -340,99 +256,34 @@ def test_clear_chat_resets_only_conversation_and_input_while_preserving_context(
 
     pipeline.llm_service.call_llm = fake_call_llm
 
-    (
-        thumbnails,
-        notes_text,
-        html_notes,
-        out_path,
-        meeting_context,
-        chat_history,
-        chat_input,
-        empty_update,
-        results_update,
-        error_update,
-        starter_update,
-        stage_progress_update,
-        versions,
-        active_id,
-        histories,
-        statuses,
-        _selector_up,
-        _budget_up,
-    ) = app._on_generate_click(
-        None,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        interval_seconds=30,
-        max_frames=8,
-        notes_style="Executive Summary",
-        output_language="English",
-        transcript_file=str(transcript_path),
-    )
-    assert empty_update.get("visible") is False
-    assert results_update.get("visible") is True
-    assert error_update.get("visible") is False
-    assert starter_update.get("visible") is True
+    events = _upload_and_generate(client, sid, transcript_path)
+    complete = next(data for name, data in events if name == "complete")
+    assert "PostgreSQL 16" in complete["notes_markdown"]
+    assert complete["has_screenshots"] is False
 
-    # First turn builds history.
-    chat_history, chat_input, histories, statuses, _, starter_after_q1 = app._on_chat_submit(
-        "Why did we discuss databases?",
-        chat_history,
-        meeting_context,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        output_language="English",
-        meeting_versions=versions,
-        active_generation_id=active_id,
-        chat_histories=histories,
-        qa_budget_statuses=statuses,
-    )
-    assert len(chat_history) == 2
-    assert starter_after_q1.get("visible") is False
+    turn1 = client.post(
+        f"/api/sessions/{sid}/chat",
+        json={"question": "Why did we discuss databases?", "output_language": "English", **PROXY_ARGS},
+    ).json()
+    assert len(turn1["history"]) == 2
+    assert turn1["starter_visible"] is False
 
-    # Clear Chat resets only active version's chatbot, chat_input, and status.
-    cleared_history, cleared_input, histories, statuses, _status_up, starter_after_clear = app._on_clear_chat(
-        active_generation_id=active_id,
-        meeting_versions=versions,
-        chat_histories=histories,
-        qa_budget_statuses=statuses,
-    )
-    assert cleared_history == []
-    assert cleared_input == {"text": "", "files": []}
-    assert histories[active_id] == []
-    assert starter_after_clear.get("visible") is True
+    cleared = client.delete(f"/api/sessions/{sid}/chat").json()
+    assert cleared["history"] == []
+    assert cleared["starter_visible"] is True
 
-    # Generated artifacts and meeting_context remain untouched and usable.
-    assert Path(out_path).exists()
-    assert "PostgreSQL 16" in notes_text
-    # The in-app pane gets an embeddable fragment: no document shell, global <style>,
-    # or theme/mode picker <select>s (those masked the notes text in the live UI).
-    assert "<h1>" in html_notes
-    assert "<!DOCTYPE" not in html_notes and "<style" not in html_notes
-    assert "theme-picker" not in html_notes and "<select" not in html_notes
-    assert thumbnails == []
-    assert meeting_context["info"]["filename"] == "design_review.transcript.txt"
+    # Export still works after clearing chat
+    export_resp = client.get(f"/api/sessions/{sid}/export?theme=ink-wash&mode=dark&download=false")
+    assert export_resp.status_code == 200
+    assert 'data-art-theme="ink-wash"' in export_resp.text
 
-    # Ask a new question after Clear Chat: LLM receives NO prior conversation turns,
-    # only the grounding context message + current user question (2 messages total).
-    fresh_history, fresh_input, _, _, _, _ = app._on_chat_submit(
-        "Which database version did Dana pick?",
-        cleared_history,
-        meeting_context,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        output_language="English",
-        meeting_versions=versions,
-        active_generation_id=active_id,
-        chat_histories=histories,
-        qa_budget_statuses=statuses,
-    )
-    assert fresh_input == {"text": "", "files": []}
-    assert len(fresh_history) == 2
-    assert fresh_history[0]["content"] == "Which database version did Dana pick?"
+    # Fresh question receives NO prior conversation turns (2 messages total: context + current question)
+    fresh = client.post(
+        f"/api/sessions/{sid}/chat",
+        json={"question": "Which database version did Dana pick?", "output_language": "English", **PROXY_ARGS},
+    ).json()
+    assert len(fresh["history"]) == 2
+    assert fresh["history"][0]["content"] == "Which database version did Dana pick?"
 
     last_qa_call = pipeline.llm_service.calls[-1]
     assert len(last_qa_call["messages"]) == 2
@@ -445,10 +296,9 @@ def test_clear_chat_resets_only_conversation_and_input_while_preserving_context(
 def test_global_reset_clears_context_and_blocks_subsequent_queries_without_llm_call(
     pipeline: PipelineService, tmp_path: Path
 ):
-    """Clicking Reset clears meeting_context, chatbot history, and question input alongside
-    all other outputs, and subsequent chat queries trigger the missing-context guardrail.
-    """
-    app = MeetingNotesApp(pipeline_service=pipeline)
+    """Resetting the session clears notes, uploads, context, and chat, triggering guardrail."""
+    client = TestClient(create_web_app(pipeline_service=pipeline))
+    sid = client.post("/api/sessions").json()["session_id"]
 
     transcript_path = tmp_path / "sprint_retro.transcript.txt"
     transcript_path.write_text(
@@ -456,110 +306,26 @@ def test_global_reset_clears_context_and_blocks_subsequent_queries_without_llm_c
         encoding="utf-8",
     )
 
-    gen_out = app._on_generate_click(
-        None,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        interval_seconds=30,
-        max_frames=8,
-        notes_style="Executive Summary",
-        output_language="English",
-        transcript_file=str(transcript_path),
-    )
-    meeting_context = gen_out[4]
-    chat_history = gen_out[5]
-    assert meeting_context is not None
+    events = _upload_and_generate(client, sid, transcript_path)
+    assert any(name == "complete" for name, _ in events)
 
-    chat_history, _, _, _, _, _ = app._on_chat_submit(
-        "How much did rollbacks drop?",
-        chat_history,
-        meeting_context,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        output_language="English",
-    )
-    assert len(chat_history) == 2
+    q1 = client.post(
+        f"/api/sessions/{sid}/chat",
+        json={"question": "How much did rollbacks drop?", "output_language": "English", **PROXY_ARGS},
+    ).json()
+    assert len(q1["history"]) == 2
     calls_before_reset = len(pipeline.llm_service.calls)
 
-    # Global Reset clears all 22 outputs including versions, active_id, histories, statuses, and UI controls.
-    reset_outputs = app._on_reset()
-    assert len(reset_outputs) == 22
-    (
-        video_val,
-        transcript_val,
-        gallery_val,
-        notes_val,
-        html_val,
-        download_val,
-        dup_banner_val,
-        capture_hint_val,
-        reset_meeting_context,
-        reset_chatbot,
-        reset_chat_input,
-        reset_empty_state,
-        reset_results,
-        reset_error_banner,
-        reset_starter_row,
-        reset_stage_progress,
-        reset_versions,
-        reset_active_id,
-        reset_histories,
-        reset_statuses,
-        reset_selector,
-        reset_budget_status,
-    ) = reset_outputs
+    reset_resp = client.post(f"/api/sessions/{sid}/reset")
+    assert reset_resp.status_code == 200
+    assert client.get(f"/api/sessions/{sid}/export").status_code == 404
 
-    assert video_val is None
-    assert transcript_val is None
-    assert gallery_val == []
-    assert notes_val == ""
-    assert html_val == ""
-    assert download_val is None
-    assert dup_banner_val.get("visible") is False
-    assert capture_hint_val.get("visible") is False
-    assert reset_meeting_context is None
-    assert reset_chatbot == []
-    assert reset_chat_input == {"text": "", "files": []}
-    assert reset_empty_state.get("visible") is True
-    assert reset_results.get("visible") is False
-    assert reset_error_banner.get("visible") is False
-    assert reset_error_banner.get("value") == ""
-    assert reset_starter_row.get("visible") is False
-    assert reset_versions == []
-    assert reset_active_id is None
-    assert reset_histories == {}
-    assert reset_statuses == {}
-    assert reset_selector.get("visible") is False
-    assert reset_selector.get("choices") == []
-    assert reset_selector.get("value") is None
-    assert reset_budget_status.get("visible") is False
-    assert reset_budget_status.get("value") == ""
-
-    # Attempting to query after Reset triggers the missing-context guardrail without calling the LLM.
-    with pytest.raises(gr.Error, match="generate meeting notes first"):
-        pipeline.query_meeting(
-            "What did Eli say?",
-            reset_chatbot,
-            reset_meeting_context,
-            PROXY_ARGS["base_url"],
-            PROXY_ARGS["api_key"],
-            PROXY_ARGS["model"],
-        )
-
-    post_reset_history, post_reset_input, _, _, _, _ = app._on_chat_submit(
-        "What did Eli say?",
-        reset_chatbot,
-        reset_meeting_context,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        output_language="English",
-    )
-    assert post_reset_input == {"text": "", "files": []}
-    assert len(post_reset_history) == 2
-    assert "generate meeting notes first" in post_reset_history[-1]["content"].lower()
+    post_reset = client.post(
+        f"/api/sessions/{sid}/chat",
+        json={"question": "What did Eli say?", "output_language": "English", **PROXY_ARGS},
+    ).json()
+    assert len(post_reset["history"]) == 2
+    assert "generate meeting notes first" in post_reset["reply"].lower()
     assert len(pipeline.llm_service.calls) == calls_before_reset
 
 
@@ -567,323 +333,139 @@ def test_global_reset_clears_context_and_blocks_subsequent_queries_without_llm_c
 def test_failed_subsequent_generation_clears_stale_meeting_context_and_chat_history(
     pipeline: PipelineService, tmp_path: Path
 ):
-    """If Meeting A succeeds and a subsequent Meeting B generation fails, _on_generate_click
-    resets meeting_context to None and clears chatbot history so Meeting A does not stay active.
-    """
-    app = MeetingNotesApp(pipeline_service=pipeline)
+    """If Meeting A succeeds and Meeting B fails, stale Meeting A context and chat are wiped."""
+    client = TestClient(create_web_app(pipeline_service=pipeline))
+    sid = client.post("/api/sessions").json()["session_id"]
 
     transcript_a = tmp_path / "meeting_one.transcript.txt"
-    transcript_a.write_text(
-        "[00:01:00] Frank: Secret codename is AURORA.",
-        encoding="utf-8",
-    )
+    transcript_a.write_text("[00:01:00] Frank: Secret codename is AURORA.", encoding="utf-8")
     transcript_b = tmp_path / "meeting_two.transcript.txt"
-    transcript_b.write_text(
-        "[00:01:00] Grace: Second meeting content.",
-        encoding="utf-8",
-    )
+    transcript_b.write_text("[00:01:00] Grace: Second meeting content.", encoding="utf-8")
 
-    gen_a = app._on_generate_click(
-        None,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        interval_seconds=30,
-        max_frames=8,
-        notes_style="Executive Summary",
-        output_language="English",
-        transcript_file=str(transcript_a),
-    )
-    ctx_a = gen_a[4]
-    chat_hist_a = gen_a[5]
-    versions_a = gen_a[12]
-    active_id_a = gen_a[13]
-    histories_a = gen_a[14]
-    statuses_a = gen_a[15]
-    assert ctx_a is not None
+    events_a = _upload_and_generate(client, sid, transcript_a)
+    assert any(name == "complete" for name, _ in events_a)
 
-    # Populate chat history on Meeting A.
-    chat_hist_a, _, histories_a, statuses_a, _, _ = app._on_chat_submit(
-        "What is the codename?",
-        chat_hist_a,
-        ctx_a,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        meeting_versions=versions_a,
-        active_generation_id=active_id_a,
-        chat_histories=histories_a,
-        qa_budget_statuses=statuses_a,
-    )
-    assert len(chat_hist_a) == 2
+    q_a = client.post(
+        f"/api/sessions/{sid}/chat",
+        json={"question": "What is the codename?", **PROXY_ARGS},
+    ).json()
+    assert len(q_a["history"]) == 2
 
-    # Now make the LLM fail during Meeting B's note generation.
     def failing_llm(*args, **kwargs):
         raise RuntimeError("upstream gateway timeout")
 
     pipeline.llm_service.call_llm = failing_llm
 
-    (
-        thumbnails_b,
-        notes_b,
-        html_b,
-        out_b,
-        ctx_b,
-        chat_hist_b,
-        chat_in_b,
-        empty_up_b,
-        results_up_b,
-        error_up_b,
-        starter_up_b,
-        _stage_progress_u,
-        versions_b,
-        active_id_b,
-        histories_b,
-        statuses_b,
-        selector_up_b,
-        budget_up_b,
-    ) = app._on_generate_click(
-        None,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        interval_seconds=30,
-        max_frames=8,
-        notes_style="Executive Summary",
-        output_language="English",
-        transcript_file=str(transcript_b),
-        meeting_versions=versions_a,
-        active_generation_id=active_id_a,
-        chat_histories=histories_a,
-        qa_budget_statuses=statuses_a,
-    )
+    events_b = _upload_and_generate(client, sid, transcript_b)
+    err = next(data for name, data in events_b if name == "error")
+    assert "upstream gateway timeout" in err["cause"]
+    assert err["preserve_results"] is False
+    assert client.get(f"/api/sessions/{sid}/export").status_code == 404
 
-    assert thumbnails_b == []
-    assert notes_b == ""
-    assert html_b == ""
-    assert out_b is None
-    assert ctx_b is None
-    assert chat_hist_b == []
-    assert chat_in_b == {"text": "", "files": []}
-    assert empty_up_b.get("visible") is True
-    assert results_up_b.get("visible") is False
-    assert error_up_b.get("visible") is True
-    assert "error-banner" in error_up_b.get("value", "")
-    assert starter_up_b.get("visible") is False
-    assert versions_b == []
-    assert active_id_b is None
-    assert histories_b == {}
-    assert statuses_b == {}
-    assert selector_up_b.get("visible") is False
-    assert budget_up_b.get("visible") is False
-
-    # Subsequent chat submission with the resulting ctx_b must trigger the missing-context guardrail.
-    guardrail_history, _, _, _, _, _ = app._on_chat_submit(
-        "What is the codename?",
-        chat_hist_b,
-        ctx_b,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-    )
-    assert len(guardrail_history) == 2
-    assert "generate meeting notes first" in guardrail_history[-1]["content"].lower()
+    guardrail = client.post(
+        f"/api/sessions/{sid}/chat",
+        json={"question": "What is the codename?", **PROXY_ARGS},
+    ).json()
+    assert len(guardrail["history"]) == 2
+    assert "generate meeting notes first" in guardrail["reply"].lower()
 
 
-def test_concurrent_sessions_are_isolated_and_hold_no_instance_state(pipeline: PipelineService):
-    """Two independent browser sessions querying through the same MeetingNotesApp /
-    PipelineService instance do not bleed context or history into each other, and
-    neither class stores active notes or chat history on self.
-    """
-    app = MeetingNotesApp(pipeline_service=pipeline)
+def test_concurrent_sessions_are_isolated_and_hold_no_instance_state(
+    pipeline: PipelineService, tmp_path: Path
+):
+    """Two independent browser sessions querying concurrently do not bleed context or history."""
+    app = create_web_app(pipeline_service=pipeline)
+    client_1 = TestClient(app)
+    client_2 = TestClient(app)
 
-    ctx_session_1 = PipelineService.build_meeting_context(
-        info={"filename": "session1_roadmap.mp4", "duration_str": "15:00", "resolution": "1920x1080"},
-        markdown_notes="## Summary\nSession 1 agreed to ship Feature Red.",
-        transcript_evidence="[00:01:00] Alice: Feature Red is our top Q1 priority.",
-        transcript_source_label="transcript",
-        frames=[{"time_str": "0:10", "ocr_text": "Slide: Feature Red KPI 99.9%", "ocr_keywords": ["feature", "red"]}],
-        output_language="English",
-        notes_style="Executive Summary",
-    )
-    ctx_session_2 = PipelineService.build_meeting_context(
-        info={"filename": "session2_finance.mp4", "duration_str": "20:00", "resolution": "1280x720"},
-        markdown_notes="## Summary\nSession 2 approved Vendor Blue contract.",
-        transcript_evidence="[00:02:00] Bob: Vendor Blue costs $45,000 annually.",
-        transcript_source_label="transcript",
-        frames=[{"time_str": "0:20", "ocr_text": "Slide: Vendor Blue $45k/yr", "ocr_keywords": ["vendor", "blue"]}],
-        output_language="Spanish",
-        notes_style="Action-Oriented",
-    )
+    sid_1 = client_1.post("/api/sessions").json()["session_id"]
+    sid_2 = client_2.post("/api/sessions").json()["session_id"]
 
-    history_session_1 = [
-        {"role": "user", "content": "Who spoke in session 1?"},
-        {"role": "assistant", "content": "Alice spoke about Feature Red."},
-    ]
-    history_session_2 = [
-        {"role": "user", "content": "Who spoke in session 2?"},
-        {"role": "assistant", "content": "Bob spoke about Vendor Blue."},
-    ]
+    t1 = tmp_path / "session1.transcript.txt"
+    t1.write_text("[00:01:00] Alice: Feature Red is our top Q1 priority.", encoding="utf-8")
+    t2 = tmp_path / "session2.transcript.txt"
+    t2.write_text("[00:02:00] Bob: Vendor Blue costs $45,000 annually.", encoding="utf-8")
 
-    recorded_payloads: dict[str, dict] = {}
+    recorded_payloads: dict[str, dict[str, Any]] = {}
 
     def fake_call_llm(messages, **kwargs):
         blob = _all_messages_text(messages)
+        if kwargs.get("stage") == "meeting_qa":
+            if "Feature Red" in blob:
+                recorded_payloads["session_1"] = {"messages": messages, "blob": blob}
+                return "Session 1 answer: Feature Red KPI is 99.9%."
+            if "Vendor Blue" in blob:
+                recorded_payloads["session_2"] = {"messages": messages, "blob": blob}
+                return "Session 2 answer: Vendor Blue costs $45,000."
+            raise AssertionError("Unexpected QA payload")
         if "Feature Red" in blob:
-            recorded_payloads["session_1"] = {"messages": messages, "kwargs": kwargs, "blob": blob}
-            return "Session 1 answer: Feature Red KPI is 99.9%."
-        if "Vendor Blue" in blob:
-            recorded_payloads["session_2"] = {"messages": messages, "kwargs": kwargs, "blob": blob}
-            return "Session 2 answer: Vendor Blue costs $45,000."
-        raise AssertionError("Unexpected prompt payload")
+            return "## Summary\nSession 1 agreed to ship Feature Red."
+        return "## Summary\nSession 2 approved Vendor Blue contract."
 
     pipeline.llm_service.call_llm = fake_call_llm
 
-    def _run_session_1():
-        return app._on_chat_submit(
-            "What is the KPI for Feature Red?",
-            history_session_1,
-            ctx_session_1,
-            PROXY_ARGS["base_url"],
-            PROXY_ARGS["api_key"],
-            PROXY_ARGS["model"],
-            output_language="English",
-            reasoning_effort="low",
-        )
+    assert any(name == "complete" for name, _ in _upload_and_generate(client_1, sid_1, t1))
+    assert any(name == "complete" for name, _ in _upload_and_generate(client_2, sid_2, t2))
 
-    def _run_session_2():
-        return app._on_chat_submit(
-            "How much does Vendor Blue cost?",
-            history_session_2,
-            ctx_session_2,
-            PROXY_ARGS["base_url"],
-            PROXY_ARGS["api_key"],
-            PROXY_ARGS["model"],
-            output_language="Spanish",
-            reasoning_effort="high",
-        )
+    def _run_1():
+        return client_1.post(
+            f"/api/sessions/{sid_1}/chat",
+            json={
+                "question": "What is the KPI for Feature Red?",
+                "output_language": "English",
+                "reasoning_effort": "low",
+                **PROXY_ARGS,
+            },
+        ).json()
+
+    def _run_2():
+        return client_2.post(
+            f"/api/sessions/{sid_2}/chat",
+            json={
+                "question": "How much does Vendor Blue cost?",
+                "output_language": "Spanish",
+                "reasoning_effort": "high",
+                **PROXY_ARGS,
+            },
+        ).json()
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        f1 = executor.submit(_run_session_1)
-        f2 = executor.submit(_run_session_2)
-        updated_hist_1, input_1, _, _, _, _ = f1.result()
-        updated_hist_2, input_2, _, _, _, _ = f2.result()
+        f1 = executor.submit(_run_1)
+        f2 = executor.submit(_run_2)
+        res_1 = f1.result()
+        res_2 = f2.result()
 
-    assert input_1 == {"text": "", "files": []}
-    assert input_2 == {"text": "", "files": []}
-    assert len(updated_hist_1) == 4
-    assert len(updated_hist_2) == 4
-    assert "Feature Red KPI is 99.9%" in updated_hist_1[-1]["content"]
-    assert "Vendor Blue costs $45,000" in updated_hist_2[-1]["content"]
+    assert "Feature Red KPI is 99.9%" in res_1["reply"]
+    assert "Vendor Blue costs $45,000" in res_2["reply"]
 
-    # Verify zero cross-session bleed in prompts sent to the LLM.
-    blob_1 = recorded_payloads["session_1"]["blob"]
-    blob_2 = recorded_payloads["session_2"]["blob"]
-    assert "Feature Red" in blob_1
-    assert "Alice spoke about Feature Red" in blob_1
-    assert "Vendor Blue" not in blob_1
-    assert "Bob spoke about Vendor Blue" not in blob_1
+    assert "Feature Red" in recorded_payloads["session_1"]["blob"]
+    assert "Vendor Blue" not in recorded_payloads["session_1"]["blob"]
+    assert "Vendor Blue" in recorded_payloads["session_2"]["blob"]
+    assert "Feature Red" not in recorded_payloads["session_2"]["blob"]
 
-    assert "Vendor Blue" in blob_2
-    assert "Bob spoke about Vendor Blue" in blob_2
-    assert "Feature Red" not in blob_2
-    assert "Alice spoke about Feature Red" not in blob_2
-
-    # Verify neither PipelineService nor MeetingNotesApp stores active meeting context or chat history on self.
     assert not hasattr(pipeline, "meeting_context")
     assert not hasattr(pipeline, "chat_history")
-    assert not hasattr(app, "meeting_context")
-    assert not hasattr(app, "chat_history")
-    assert app.meeting_context_state.value is None
 
 
-def test_ui_lifecycle_event_wiring_preserves_notes_on_clear_chat_and_resets_all_on_reset():
-    """Verify Gradio event graph wiring for Generate, Clear Chat, and Reset buttons."""
-    app = MeetingNotesApp()
+def test_web_ui_lifecycle_routes_preserve_notes_on_clear_chat_and_reset_all_on_reset(
+    pipeline: PipelineService, tmp_path: Path
+):
+    """Verify Clear Chat leaves notes & export intact while Reset clears everything."""
+    client = TestClient(create_web_app(pipeline_service=pipeline))
+    sid = client.post("/api/sessions").json()["session_id"]
 
-    # Chatbot visually indicates when no notes have been generated yet via placeholder.
-    assert "generate meeting notes first" in (app.chatbot.placeholder or "").lower()
-    assert app.meeting_context_state.value is None
+    t = tmp_path / "weekly.transcript.txt"
+    t.write_text("[00:00:10] Sam: Shipped new web workspace.", encoding="utf-8")
 
-    def _find_block_fn(method_name: str):
-        for fn_obj in app.demo.fns.values():
-            fn = getattr(fn_obj, "fn", None)
-            if fn is not None and getattr(fn, "__name__", "") == method_name:
-                return fn_obj
-        raise AssertionError(f"Could not find Gradio function for {method_name}")
+    events = _upload_and_generate(client, sid, t)
+    assert any(name == "complete" for name, _ in events)
 
-    clear_fn = _find_block_fn("_on_clear_chat")
-    assert [c._id for c in clear_fn.inputs] == [
-        app.active_generation_id_state._id,
-        app.meeting_versions_state._id,
-        app.chat_histories_state._id,
-        app.qa_budget_statuses_state._id,
-    ]
-    assert [c._id for c in clear_fn.outputs] == [
-        app.chatbot._id,
-        app.chat_input._id,
-        app.chat_histories_state._id,
-        app.qa_budget_statuses_state._id,
-        app.qa_budget_status._id,
-        app.starter_row._id,
-    ]
-    for untouched in (
-        app.meeting_context_state._id,
-        app.meeting_versions_state._id,
-        app.notes_output._id,
-        app.html_preview._id,
-        app.screenshots_gallery._id,
-        app.download_file._id,
-    ):
-        assert untouched not in [c._id for c in clear_fn.outputs]
+    client.post(f"/api/sessions/{sid}/chat", json={"question": "What shipped?", **PROXY_ARGS})
+    assert client.delete(f"/api/sessions/{sid}/chat").json()["history"] == []
+    assert client.get(f"/api/sessions/{sid}/export").status_code == 200
 
-    gen_fn = _find_block_fn("_on_generate_click")
-    assert [c._id for c in gen_fn.outputs] == [
-        app.screenshots_gallery._id,
-        app.notes_output._id,
-        app.html_preview._id,
-        app.download_file._id,
-        app.meeting_context_state._id,
-        app.chatbot._id,
-        app.chat_input._id,
-        app.empty_state_container._id,
-        app.results_container._id,
-        app.error_banner._id,
-        app.starter_row._id,
-        app.stage_progress_html._id,
-        app.meeting_versions_state._id,
-        app.active_generation_id_state._id,
-        app.chat_histories_state._id,
-        app.qa_budget_statuses_state._id,
-        app.notes_version_selector._id,
-        app.qa_budget_status._id,
-    ]
-
-    reset_fn = _find_block_fn("_on_reset")
-    assert [c._id for c in reset_fn.outputs] == [
-        app.video_input._id,
-        app.transcript_input._id,
-        app.screenshots_gallery._id,
-        app.notes_output._id,
-        app.html_preview._id,
-        app.download_file._id,
-        app.dup_banner._id,
-        app.capture_hint._id,
-        app.meeting_context_state._id,
-        app.chatbot._id,
-        app.chat_input._id,
-        app.empty_state_container._id,
-        app.results_container._id,
-        app.error_banner._id,
-        app.starter_row._id,
-        app.stage_progress_html._id,
-        app.meeting_versions_state._id,
-        app.active_generation_id_state._id,
-        app.chat_histories_state._id,
-        app.qa_budget_statuses_state._id,
-        app.notes_version_selector._id,
-        app.qa_budget_status._id,
-    ]
+    assert client.post(f"/api/sessions/{sid}/reset").status_code == 200
+    assert client.get(f"/api/sessions/{sid}/export").status_code == 404
 
 
 @pytest.mark.e2e
@@ -894,10 +476,11 @@ def test_same_meeting_version_selector_eviction_and_parallel_chat_isolation(
 ):
     """Regenerating the same Transcript creates monotonic versions (v1..v4) with eviction at cap=3,
     preserves isolated parallel chat histories and budget statuses, respects each version's output_language
-    over left-pane language_dd, scopes Clear Chat to the active version, and preserves results on failed regeneration.
+    over request language, scopes Clear Chat to the active version, and preserves results on failed regeneration.
     """
     monkeypatch.setenv("LLM_QA_MAX_NOTE_VERSIONS", "3")
-    app = MeetingNotesApp(pipeline_service=pipeline)
+    client = TestClient(create_web_app(pipeline_service=pipeline))
+    sid = client.post("/api/sessions").json()["session_id"]
 
     transcript_path = tmp_path / "roadmap_sync.transcript.txt"
     transcript_path.write_text(
@@ -917,210 +500,127 @@ def test_same_meeting_version_selector_eviction_and_parallel_chat_isolation(
     pipeline.llm_service.call_llm = fake_call_llm
 
     # v1: Executive Summary / English
-    out1 = app._on_generate_click(
-        None,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        interval_seconds=30,
-        max_frames=8,
+    ev1 = _upload_and_generate(
+        client,
+        sid,
+        transcript_path,
         notes_style="Executive Summary",
         output_language="English",
-        transcript_file=str(transcript_path),
     )
-    notes_v1 = out1[1]
-    ctx_v1 = out1[4]
-    versions, active_id, histories, statuses, selector_u, budget_u = out1[12:18]
-    assert len(versions) == 1
-    assert ctx_v1["version_number"] == 1
-    assert ctx_v1["version_label"].startswith("v1 · Executive Summary · English · gpt-4o · ")
-    assert selector_u.get("visible") is True
-    assert budget_u.get("visible") is True
+    c1 = next(data for name, data in ev1 if name == "complete")
+    v1_id = c1["active_generation_id"]
+    assert len(c1["versions"]) == 1
+    assert c1["versions"][0]["version_number"] == 1
+    assert c1["versions"][0]["version_label"].startswith("v1 · Executive Summary · English · gpt-4o · ")
+    assert c1["budget_status"]
 
     # Ask a question in v1
-    chat_v1, _, histories, statuses, budget_after_v1_q1, starter_v1_q1 = app._on_chat_submit(
-        "What is the launch target?",
-        out1[5],
-        ctx_v1,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        output_language="English",
-        meeting_versions=versions,
-        active_generation_id=active_id,
-        chat_histories=histories,
-        qa_budget_statuses=statuses,
-    )
-    assert len(chat_v1) == 2
-    assert starter_v1_q1.get("visible") is False
-    assert "v1 · Executive Summary · English" in budget_after_v1_q1.get("value", "")
+    q1 = client.post(
+        f"/api/sessions/{sid}/chat",
+        json={"question": "What is the launch target?", "output_language": "English", **PROXY_ARGS},
+    ).json()
+    assert len(q1["history"]) == 2
+    assert q1["starter_visible"] is False
+    assert "v1 · Executive Summary · English" in q1["budget_status"]
 
     # v2: Action-Oriented / Spanish on the SAME transcript
-    out2 = app._on_generate_click(
-        None,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        interval_seconds=30,
-        max_frames=8,
+    ev2 = _upload_and_generate(
+        client,
+        sid,
+        transcript_path,
         notes_style="Action-Oriented",
         output_language="Spanish",
-        transcript_file=str(transcript_path),
-        meeting_versions=versions,
-        active_generation_id=active_id,
-        chat_histories=histories,
-        qa_budget_statuses=statuses,
-        prev_thumbnails=out1[0],
-        prev_notes_text=notes_v1,
-        prev_html_notes=out1[2],
-        prev_out_path=out1[3],
     )
-    notes_v2 = out2[1]
-    ctx_v2 = out2[4]
-    versions, active_id, histories, statuses, selector_u, budget_u = out2[12:18]
-    assert len(versions) == 2
-    assert ctx_v2["version_number"] == 2
-    assert ctx_v2["version_label"].startswith("v2 · Action-Oriented · Spanish · gpt-4o · ")
-    assert out2[5] == []  # Fresh empty chat session for v2
-    assert out2[10].get("visible") is True  # starter_row visible on fresh v2
-    assert notes_v2 != notes_v1  # Meeting Notes tab updated to latest (v2)
-    assert len(histories[ctx_v1["generation_id"]]) == 2  # v1 chat preserved
+    c2 = next(data for name, data in ev2 if name == "complete")
+    v2_id = c2["active_generation_id"]
+    assert len(c2["versions"]) == 2
+    assert c2["versions"][1]["version_number"] == 2
+    assert c2["versions"][1]["version_label"].startswith("v2 · Action-Oriented · Spanish · gpt-4o · ")
+    assert c2["chat_history"] == []
+    assert c2["notes_markdown"] != c1["notes_markdown"]
 
     # Ask a question in v2
-    chat_v2, _, histories, statuses, _, _ = app._on_chat_submit(
-        "When does security audit finish?",
-        out2[5],
-        ctx_v2,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        output_language="Spanish",
-        meeting_versions=versions,
-        active_generation_id=active_id,
-        chat_histories=histories,
-        qa_budget_statuses=statuses,
-    )
-    assert len(chat_v2) == 2
+    q2 = client.post(
+        f"/api/sessions/{sid}/chat",
+        json={"question": "When does security audit finish?", "output_language": "Spanish", **PROXY_ARGS},
+    ).json()
+    assert len(q2["history"]) == 2
 
-    # Switch back to v1 via notes_version_selector.input -> restores v1 history, hides starter_row
-    sel_active_id, sel_ctx, sel_chat, sel_status_u, sel_starter_u = app._on_version_select(
-        ctx_v1["generation_id"],
-        versions,
-        histories,
-        statuses,
+    # Switch back to v1 -> restores v1 history, hides starter chips
+    sel_v1 = client.post(
+        f"/api/sessions/{sid}/chat/version",
+        json={"generation_id": v1_id},
     )
-    assert sel_active_id == ctx_v1["generation_id"]
-    assert sel_ctx["generation_id"] == ctx_v1["generation_id"]
-    assert sel_chat == chat_v1
-    assert sel_starter_u.get("visible") is False
-    assert "v1 · Executive Summary · English" in sel_status_u.get("value", "")
+    assert sel_v1.status_code == 200
+    sel_v1_data = sel_v1.json()
+    assert sel_v1_data["active_generation_id"] == v1_id
+    assert sel_v1_data["history"] == q1["history"]
+    assert sel_v1_data["starter_visible"] is False
+    assert "v1 · Executive Summary · English" in sel_v1_data["budget_status"]
 
-    # Submit a question on v1 while left-pane language_dd is set to "Japanese" -> v1's English takes precedence
-    chat_v1_turn2, _, histories, statuses, _, _ = app._on_chat_submit(
-        "Repeat the date",
-        sel_chat,
-        sel_ctx,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        output_language="Japanese",
-        meeting_versions=versions,
-        active_generation_id=sel_active_id,
-        chat_histories=histories,
-        qa_budget_statuses=statuses,
-    )
-    assert len(chat_v1_turn2) == 4
+    # Submit a question on v1 while request sends output_language="Japanese" -> v1's English takes precedence
+    q1_t2 = client.post(
+        f"/api/sessions/{sid}/chat",
+        json={"question": "Repeat the date", "output_language": "Japanese", **PROXY_ARGS},
+    ).json()
+    assert len(q1_t2["history"]) == 4
     assert "responding in English" in recorded_system_prompts[-1]
     assert "Japanese" not in recorded_system_prompts[-1]
 
     # Clear Chat on v1 clears ONLY v1; v2's history stays intact
-    cleared_v1, _, histories, statuses, cleared_status_u, cleared_starter_u = app._on_clear_chat(
-        active_generation_id=sel_active_id,
-        meeting_versions=versions,
-        chat_histories=histories,
-        qa_budget_statuses=statuses,
-    )
-    assert cleared_v1 == []
-    assert histories[ctx_v1["generation_id"]] == []
-    assert histories[ctx_v2["generation_id"]] == chat_v2
-    assert cleared_starter_u.get("visible") is True
-    assert "Meeting Chat ready" in cleared_status_u.get("value", "")
+    cleared_v1 = client.delete(f"/api/sessions/{sid}/chat").json()
+    assert cleared_v1["history"] == []
+    assert cleared_v1["starter_visible"] is True
+    assert "Meeting Chat ready" in cleared_v1["budget_status"]
+
+    sel_v2_check = client.post(
+        f"/api/sessions/{sid}/chat/version",
+        json={"generation_id": v2_id},
+    ).json()
+    assert sel_v2_check["history"] == q2["history"]
 
     # Generate v3 and v4 -> cap=3 evicts v1 and retains monotonic v2, v3, v4
-    out3 = app._on_generate_click(
-        None,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        interval_seconds=30,
-        max_frames=8,
+    ev3 = _upload_and_generate(
+        client,
+        sid,
+        transcript_path,
         notes_style="Technical Deep-Dive",
         output_language="French",
-        transcript_file=str(transcript_path),
-        meeting_versions=versions,
-        active_generation_id=sel_active_id,
-        chat_histories=histories,
-        qa_budget_statuses=statuses,
-        prev_thumbnails=out2[0],
-        prev_notes_text=notes_v2,
-        prev_html_notes=out2[2],
-        prev_out_path=out2[3],
     )
-    versions, active_id, histories, statuses = out3[12:16]
-    assert [v["version_number"] for v in versions] == [1, 2, 3]
+    c3 = next(data for name, data in ev3 if name == "complete")
+    assert [v["version_number"] for v in c3["versions"]] == [1, 2, 3]
 
-    out4 = app._on_generate_click(
-        None,
-        PROXY_ARGS["base_url"],
-        PROXY_ARGS["api_key"],
-        PROXY_ARGS["model"],
-        interval_seconds=30,
-        max_frames=8,
+    ev4 = _upload_and_generate(
+        client,
+        sid,
+        transcript_path,
         notes_style="Executive Summary",
         output_language="German",
-        transcript_file=str(transcript_path),
-        meeting_versions=versions,
-        active_generation_id=active_id,
-        chat_histories=histories,
-        qa_budget_statuses=statuses,
-        prev_thumbnails=out3[0],
-        prev_notes_text=out3[1],
-        prev_html_notes=out3[2],
-        prev_out_path=out3[3],
     )
-    versions, active_id, histories, statuses, selector_u4, _ = out4[12:18]
-    assert [v["version_number"] for v in versions] == [2, 3, 4]
-    assert ctx_v1["generation_id"] not in histories
-    assert ctx_v1["generation_id"] not in statuses
-    assert ctx_v2["generation_id"] in histories
-    assert len(selector_u4.get("choices", [])) == 3
-    assert selector_u4.get("value") == active_id
+    c4 = next(data for name, data in ev4 if name == "complete")
+    assert [v["version_number"] for v in c4["versions"]] == [2, 3, 4]
+    assert client.post(
+        f"/api/sessions/{sid}/chat/version",
+        json={"generation_id": v1_id},
+    ).status_code == 404
+    sel_v2_still = client.post(
+        f"/api/sessions/{sid}/chat/version",
+        json={"generation_id": v2_id},
+    ).json()
+    assert sel_v2_still["history"] == q2["history"]
 
     # Failed same-source regeneration preserves v2, v3, v4 and prior Meeting Notes
     pipeline.llm_service.call_llm = lambda *args, **kwargs: (_ for _ in ()).throw(
         RuntimeError("401 Unauthorized")
     )
-    out_fail = app._on_generate_click(
-        None,
-        PROXY_ARGS["base_url"],
-        "bad-key",
-        PROXY_ARGS["model"],
-        interval_seconds=30,
-        max_frames=8,
+    ev_fail = _upload_and_generate(
+        client,
+        sid,
+        transcript_path,
         notes_style="Executive Summary",
         output_language="English",
-        transcript_file=str(transcript_path),
-        meeting_versions=versions,
-        active_generation_id=active_id,
-        chat_histories=histories,
-        qa_budget_statuses=statuses,
-        prev_thumbnails=out4[0],
-        prev_notes_text=out4[1],
-        prev_html_notes=out4[2],
-        prev_out_path=out4[3],
     )
-    assert out_fail[1] == out4[1]  # Latest Meeting Notes preserved
-    assert out_fail[8].get("visible") is True  # results_container remains visible
-    assert out_fail[9].get("visible") is True  # error_banner visible
-    assert [v["version_number"] for v in out_fail[12]] == [2, 3, 4]
-    assert out_fail[16].get("visible") is True  # selector preserved
+    fail_payload = next(data for name, data in ev_fail if name == "error")
+    assert fail_payload["preserve_results"] is True
+    assert [v["version_number"] for v in fail_payload["versions"]] == [2, 3, 4]
+    assert client.get(f"/api/sessions/{sid}/export").status_code == 200

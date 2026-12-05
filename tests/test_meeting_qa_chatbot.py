@@ -12,6 +12,7 @@ import uuid
 
 import gradio as gr
 import pytest
+from fastapi.testclient import TestClient
 
 from meeting_notes.pipeline import (
     MeetingContext,
@@ -20,7 +21,7 @@ from meeting_notes.pipeline import (
     QABudgetReport,
     QAReplyResult,
 )
-from meeting_notes.ui import MeetingNotesApp
+from meeting_notes.web import create_web_app
 
 PROXY_ARGS = dict(
     base_url="http://localhost:4000",
@@ -297,19 +298,6 @@ def test_empty_question_guardrail_leaves_history_unchanged_without_calling_llm(
     assert safe_reply == ""
     assert safe_history == prior_history
     assert pipeline.llm_service.calls == []
-
-
-def test_ui_wiring_builds_chat_tab_and_state():
-    app = MeetingNotesApp()
-    assert isinstance(app.meeting_context_state, gr.State)
-    assert isinstance(app.chatbot, gr.Chatbot)
-    assert isinstance(app.chat_input, gr.MultimodalTextbox)
-    assert app.chat_input.file_count == "multiple"
-    assert app.chat_input.file_types == ["image"]
-    assert app.chat_input.submit_btn is False
-    assert app.chat_input.placeholder == "Ask a question about the meeting..."
-    assert isinstance(app.send_btn, gr.Button)
-    assert isinstance(app.clear_chat_btn, gr.Button)
 
 
 def test_qa_budget_report_defaults_and_immutability():
@@ -736,3 +724,32 @@ def test_query_meeting_rejects_excess_chat_attachments(pipeline, tmp_path):
     assert safe_hist[-1]["role"] == "assistant"
     assert pipeline.llm_service.calls == []
 
+
+def test_web_ui_wiring_serves_chat_controls_and_endpoints(pipeline):
+    client = TestClient(create_web_app(pipeline_service=pipeline))
+    page = client.get("/")
+    assert page.status_code == 200
+    for marker in (
+        "Meeting Chat",
+        "Notes Version",
+        "notes-version-select",
+        "chat-attach-btn",
+        "chat-input",
+        "send-chat-btn",
+        "clear-chat-btn",
+    ):
+        assert marker in page.text
+
+    sid = client.post("/api/sessions").json()["session_id"]
+    resp = client.post(
+        f"/api/sessions/{sid}/chat",
+        json={"question": "What were the action items?", **PROXY_ARGS},
+    )
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert "generate meeting notes first" in payload["reply"].lower()
+    assert len(payload["history"]) == 2
+
+    cleared = client.delete(f"/api/sessions/{sid}/chat")
+    assert cleared.status_code == 200
+    assert cleared.json()["history"] == []

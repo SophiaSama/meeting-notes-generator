@@ -1,22 +1,39 @@
-from meeting_notes.notes import NotesService
+from meeting_notes.notes import (
+    NotesService,
+    extract_notes_preview_html,
+    retheme_exported_html,
+)
 from meeting_notes.themes import (
     DEFAULT_THEME,
     FONT_IMPORT,
     THEMES,
     build_export_css,
-    build_ui_css,
     get_theme,
+    theme_catalog,
     theme_choices,
 )
 
 INFO = {"filename": "weekly_sync.mp4", "duration_str": "10:00"}
-EXPECTED = {"ink-wash", "ukiyo-e", "rococo", "impressionism", "ghibli-inspired", "springfield-inspired"}
+EXPECTED = {
+    "ink-wash",
+    "ukiyo-e",
+    "rococo",
+    "impressionism",
+    "ghibli-inspired",
+    "springfield-inspired",
+}
 
 
 def test_registry_contains_requested_styles():
     assert EXPECTED <= set(THEMES)
     assert DEFAULT_THEME in THEMES
     assert len(theme_choices()) == len(THEMES)
+    catalog = theme_catalog()
+    assert len(catalog) == len(THEMES)
+    for entry in catalog:
+        assert {"id", "label", "description", "radius", "light", "dark"} <= set(entry)
+        assert {"bg", "surface", "fg", "muted", "accent", "on_accent", "border", "heading"} <= set(entry["light"])
+        assert {"bg", "surface", "fg", "muted", "accent", "on_accent", "border", "heading"} <= set(entry["dark"])
 
 
 def test_get_theme_falls_back_to_default():
@@ -24,10 +41,9 @@ def test_get_theme_falls_back_to_default():
     assert get_theme(None).id == DEFAULT_THEME
 
 
-def test_every_theme_has_ui_and_export_css():
-    ui, export = build_ui_css(), build_export_css()
+def test_every_theme_has_export_css():
+    export = build_export_css()
     for tid in EXPECTED:
-        assert f'data-art-theme="{tid}"' in ui
         assert f'data-art-theme="{tid}"' in export
 
 
@@ -41,6 +57,45 @@ def test_html_export_defaults_and_ignores_unknown_theme():
     svc = NotesService()
     assert f'data-art-theme="{DEFAULT_THEME}"' in svc.build_html_notes("x", [], INFO, "m")
     assert f'data-art-theme="{DEFAULT_THEME}"' in svc.build_html_notes("x", [], INFO, "m", theme="bogus")
+
+
+def test_extract_notes_preview_html_strips_style_script_and_picker():
+    raw_export = NotesService().build_html_notes(
+        "## Summary\n\n- Action item\n\n> Quoted point\n\n<figure class=\"screenshot\"><img src=\"data:image/jpeg;base64,abc\"><figcaption>Shot</figcaption></figure>",
+        [],
+        INFO,
+        "gpt-4o-mini",
+        theme="ink-wash",
+    )
+    injected = raw_export.replace("</body>", "<script>alert(1)</script></body>")
+    preview = extract_notes_preview_html(injected)
+    assert "<style" not in preview.lower()
+    assert "<script" not in preview.lower()
+    assert "theme-picker" not in preview
+    assert "<h2>Summary</h2>" in preview
+    assert "<li>Action item</li>" in preview
+    assert "<blockquote>Quoted point</blockquote>" in preview
+    assert '<figure class="screenshot">' in preview
+
+
+def test_retheme_exported_html_switches_theme_mode_and_picker_visibility():
+    base = NotesService().build_html_notes("## Agenda\n- Item 1", [], INFO, "gpt-4o-mini")
+
+    preview_doc = retheme_exported_html(base, theme="ink-wash", mode="dark", hide_picker=True)
+    assert 'data-art-theme="ink-wash"' in preview_doc
+    assert 'data-mode="dark"' in preview_doc
+    assert ".theme-picker{display:none!important;}" in preview_doc
+
+    download_doc = retheme_exported_html(base, theme="ukiyo-e", mode="light", hide_picker=False)
+    assert 'data-art-theme="ukiyo-e"' in download_doc
+    assert 'data-mode="light"' in download_doc
+    assert '<option value="ukiyo-e" selected>' in download_doc
+    assert '<option value="light" selected>' in download_doc
+    assert ".theme-picker{display:none!important;}" not in download_doc
+
+    auto_doc = retheme_exported_html(download_doc, theme="bogus-theme", mode="auto", hide_picker=False)
+    assert f'<body data-art-theme="{DEFAULT_THEME}">' in auto_doc
+    assert '<option value="auto" selected>' in auto_doc
 
 
 def _lum(hex_color: str) -> float:
@@ -70,12 +125,6 @@ def test_palettes_meet_contrast_in_both_modes():
             assert _contrast(p.muted, p.surface) >= 4.5, (t.id, mode, "muted/surface")
             assert _contrast(p.on_accent, p.accent) >= 4.5, (t.id, mode, "button")
             assert _contrast(p.heading, p.bg) >= 3.0, (t.id, mode, "heading/bg")
-
-
-def test_ui_css_has_dark_rules_per_theme():
-    ui = build_ui_css()
-    for tid in EXPECTED:
-        assert f'html.dark[data-art-theme="{tid}"]' in ui
 
 
 def test_export_supports_dark_via_media_query_and_override():
@@ -125,14 +174,11 @@ def test_each_theme_has_a_distinct_primary_font():
 def test_web_fonts_are_imported_for_every_theme():
     for family in FONT_MAP.values():
         assert family.replace(" ", "+") in FONT_IMPORT, family
-    assert build_ui_css().startswith("@import")
     assert build_export_css().startswith("@import")
 
 
-def test_fonts_are_wired_into_ui_and_export_css():
-    ui, export = build_ui_css(), build_export_css()
+def test_fonts_are_wired_into_export_css():
+    export = build_export_css()
     for tid in FONT_MAP:
         font = THEMES[tid].font
         assert f"--font: {font}" in export, tid
-        if tid != DEFAULT_THEME:  # default keeps Gradio's own styling in the live UI
-            assert f"--font: {font}" in ui, tid

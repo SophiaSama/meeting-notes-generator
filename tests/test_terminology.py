@@ -3,71 +3,87 @@
 from __future__ import annotations
 
 from pathlib import Path
+from fastapi.testclient import TestClient
 import pytest
 
-from meeting_notes.ui import MeetingNotesApp
 from meeting_notes.views import (
     STARTER_QUESTIONS,
     classify_error,
     map_progress_to_stage,
     render_empty_state,
 )
+from meeting_notes.web import create_web_app
 
 
-class TestGradioUITerminology:
-    """Validate all visible UI component labels in MeetingNotesApp."""
+class TestWebUITerminology:
+    """Validate all visible UI labels served by the modern web workspace."""
 
     @pytest.fixture
-    def app(self):
-        return MeetingNotesApp()
+    def client(self):
+        return TestClient(create_web_app())
 
-    def test_app_title_and_header(self, app: MeetingNotesApp):
-        assert app.demo.title == "Meeting Notes Helper"
+    def test_app_title_and_header(self, client: TestClient):
+        html_text = client.get("/").text
+        assert "<title>Meeting Notes Helper</title>" in html_text
+        assert "Meeting Notes Helper" in html_text
+        assert "data-art-theme" not in html_text
 
-    def test_provider_settings_terminology(self, app: MeetingNotesApp):
-        # Accordion label must be 'Provider Settings', not 'LLM Provider Settings'
-        assert app.provider_accordion.label == "Provider Settings"
-        assert "LLM Provider Settings" not in app.provider_accordion.label
+    def test_provider_settings_terminology(self, client: TestClient):
+        html_text = client.get("/").text
+        assert "Provider Settings" in html_text
+        assert "LLM Provider Settings" not in html_text
 
-    def test_input_component_labels(self, app: MeetingNotesApp):
-        assert app.video_input.label == "Recording"
-        assert app.transcript_input.label == "Transcript (optional, skips Recording processing)"
+    def test_input_component_labels(self, client: TestClient):
+        html_text = client.get("/").text
+        assert "Recording" in html_text
+        assert "Transcript" in html_text
 
-    def test_notes_style_and_language_labels(self, app: MeetingNotesApp):
-        blocks_dict = app.demo.blocks
-        labels = [getattr(b, "label", None) for b in blocks_dict.values()]
-        assert "Notes Style" in labels
-        assert "Meeting Notes language" in labels
-        assert "Output language" not in labels
+    def test_notes_style_and_language_labels(self, client: TestClient):
+        html_text = client.get("/").text
+        assert "Notes Style" in html_text
+        assert "Meeting Notes language" in html_text
+        assert "Output language" not in html_text
 
-    def test_generate_and_reset_button_labels(self, app: MeetingNotesApp):
-        assert app.generate_btn.value == "Generate Meeting Notes"
-        assert app.reset_btn.value == "Reset"
+    def test_generate_and_reset_button_labels(self, client: TestClient):
+        html_text = client.get("/").text
+        assert "Generate Meeting Notes" in html_text
+        assert ">Reset<" in html_text
 
-    def test_results_pane_labels_and_tabs(self, app: MeetingNotesApp):
-        assert app.screenshots_gallery.label == "Screenshots"
-        assert app.copy_md_btn.value == "Copy Markdown"
-        assert getattr(app.download_btn, "label", None) == "Download HTML"
-        assert app.html_notes.label == "Rendered Meeting Notes"
+    def test_results_pane_labels_and_tabs(self, client: TestClient):
+        html_text = client.get("/").text
+        assert "Rendered Meeting Notes" in html_text
+        assert "Copy Markdown" in html_text
+        assert "Export Preview" in html_text
+        assert "Download HTML" in html_text
+        assert "Screenshots" in html_text
+        assert "No Meeting Notes yet" in html_text
+        assert "Add a Recording or Transcript to begin" in html_text
 
-    def test_chat_component_labels(self, app: MeetingNotesApp):
-        assert app.chatbot.label == "Meeting Chat"
-        assert "Meeting Notes" in app.chatbot.placeholder
-        assert app.chat_input.placeholder == "Ask a question about the meeting..."
-        assert app.notes_version_selector.label == "Meeting Notes version"
+    def test_chat_component_labels(self, client: TestClient):
+        html_text = client.get("/").text
+        assert "Meeting Chat" in html_text
+        assert "Ask a question about the meeting..." in html_text
+        assert "Notes Version" in html_text
+        assert "Attach Image" in html_text
+        assert "Export to Obsidian" in html_text
+        assert "Obsidian Vault Path" in html_text
+        assert "Prepare Obsidian Export" in html_text
+        cfg = client.get("/api/config").json()
+        assert cfg["starter_questions"] == STARTER_QUESTIONS
 
         new_ui_labels = [
-            app.notes_version_selector.label,
-            app.chat_input.label,
-            app.chat_input.placeholder,
-            app.chatbot.label,
-            app.chatbot.placeholder,
-            app.send_btn.value,
-            app.clear_chat_btn.value,
+            "Notes Version",
+            "Meeting Chat",
+            "Ask a question about the meeting...",
+            "Attach Image",
+            "Clear Chat",
+            "Export to Obsidian",
+            "Obsidian Vault Path",
+            "Prepare Obsidian Export",
         ]
         avoided_terms = ("minutes", "video", "frame", "chatbot")
         for label in new_ui_labels:
-            lowered = str(label or "").lower()
+            lowered = label.lower()
             for term in avoided_terms:
                 assert term not in lowered, (
                     f"Avoided GLOSSARY.md term {term!r} found in UI label {label!r}"
