@@ -1,0 +1,50 @@
+{
+  "name": "meeting-notes-helper",
+  "version": "0.1.0",
+  "description": "Meeting Notes Helper: turn a meeting Recording or Transcript into structured Meeting Notes and answer questions in Meeting Chat using your configured Provider.",
+  "author": {
+    "name": "Wang Ruiping",
+    "url": "https://github.com/SophiaSama"
+  },
+  "repository": "https://github.com/SophiaSama/meeting-notes-generator",
+  "license": "MIT",
+  "keywords": [
+    "meeting-notes",
+    "recording",
+    "transcript",
+    "obsidian",
+    "mcp"
+  ],
+  "userConfig": {
+    "llm_base_url": {
+      "type": "string",
+      "title": "Provider Base URL",
+      "description": "Optional OpenAI-compatible Provider endpoint URL used to generate Meeting Notes (defaults to https://api.openai.com/v1 or your shell environment).",
+      "sensitive": false
+    },
+    "llm_api_key": {
+      "type": "string",
+      "title": "Provider API Key",
+      "description": "Optional API key for your OpenAI-compatible Provider (stored securely in the OS keychain; falls back to LLM_API_KEY or OPENAI_API_KEY if unset).",
+      "sensitive": true
+    },
+    "llm_model": {
+      "type": "string",
+      "title": "Provider Model",
+      "description": "Optional model identifier for your Provider when generating Meeting Notes (defaults to gpt-4o-mini or LLM_MODEL if unset).",
+      "sensitive": false
+    },
+    "gemini_api_key": {
+      "type": "string",
+      "title": "Gemini Transcription API Key",
+      "description": "Optional Gemini API key used to produce a Transcript from a Recording (stored securely in the OS keychain; falls back to GEMINI_API_KEY or GOOGLE_API_KEY).",
+      "sensitive": true
+    },
+    "obsidian_vault_path": {
+      "type": "string",
+      "title": "Default Obsidian Vault Path",
+      "description": "Optional filesystem path to your Obsidian vault used when exporting Meeting Notes without an explicit vault path.",
+      "sensitive": false
+    }
+  }
+}

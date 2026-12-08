@@ -19,12 +19,19 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from html import escape
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 
-import gradio as gr
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from .bootstrap import (
+    GEMINI_API_KEY_KEYS,
+    default_obsidian_vault_path,
+    env_first,
+    html_output_dir,
+    minutes_dir as get_minutes_dir,
+    uploads_dir as get_uploads_dir,
+)
 from .llm import (
     LLMOutputLimitError,
     LLMService,
@@ -45,6 +52,20 @@ _SCREENSHOT_FILENAME_RE = re.compile(
     r"^screenshot_(\d+)\.(jpg|jpeg|png)$",
     flags=re.IGNORECASE,
 )
+
+
+class MeetingNotesError(Exception):
+    """Structured domain error raised by the core pipeline without UI coupling."""
+
+    def __init__(self, message: str, title: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.title = title
+
+
+def _noop_progress(fraction: float, desc: str = "") -> None:
+    """Default no-op progress callback for headless pipeline execution."""
+    return None
 
 
 class MeetingContext(dict):
@@ -233,11 +254,11 @@ class PipelineService:
         if named_value:
             return Path(named_value)
 
-        raise gr.Error("Unsupported video input format from Gradio.")
+        raise MeetingNotesError("Unsupported video input format.")
 
     @staticmethod
     def _resolve_input_text_path(text_file) -> Path:
-        """Normalize Gradio text file payloads to a filesystem path."""
+        """Normalize text file payloads to a filesystem path."""
         if isinstance(text_file, str):
             return Path(text_file)
 
@@ -251,30 +272,30 @@ class PipelineService:
         if named_value:
             return Path(named_value)
 
-        raise gr.Error("Unsupported transcript input format from Gradio.")
+        raise MeetingNotesError("Unsupported transcript input format.")
 
     @staticmethod
     def _load_transcript_text(transcript_file) -> tuple[Path, str]:
         """Read uploaded transcript text from disk with a safe fallback decoder."""
         transcript_path = PipelineService._resolve_input_text_path(transcript_file)
         if not transcript_path.exists():
-            raise gr.Error(f"Uploaded transcript path does not exist: {transcript_path}")
+            raise MeetingNotesError(f"Uploaded transcript path does not exist: {transcript_path}")
 
         try:
             transcript_text = transcript_path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             transcript_text = transcript_path.read_text(encoding="utf-8", errors="replace")
         except OSError as e:
-            raise gr.Error(f"Cannot read transcript file: {transcript_path}") from e
+            raise MeetingNotesError(f"Cannot read transcript file: {transcript_path}") from e
 
         if not transcript_text.strip():
-            raise gr.Error("Uploaded transcript is empty.")
+            raise MeetingNotesError("Uploaded transcript is empty.")
 
         return transcript_path, transcript_text
 
     @staticmethod
     def _upload_index_path() -> Path:
-        return Path.cwd() / "artifacts" / "uploads" / ".upload_index.json"
+        return get_uploads_dir() / ".upload_index.json"
 
     @classmethod
     def _load_upload_index(cls) -> dict:
@@ -354,7 +375,7 @@ class PipelineService:
         if not staged_name:
             return None
 
-        minutes_dir = Path.cwd() / "artifacts" / "meeting_minutes"
+        minutes_dir = get_minutes_dir()
         if not minutes_dir.exists():
             return None
 
@@ -398,15 +419,16 @@ class PipelineService:
     def check_upload_for_duplicate(self, video_file):
         """Upload-time notice: inform the user when this content was seen before.
 
-        The upload is kept (the user can still generate notes); we surface both a
-        warning toast and a persistent banner. Generation later reuses the
-        existing staged copy instead of writing a second file to
-        ``artifacts/uploads/``.
+        The upload is kept (the user can still generate notes); we surface a
+        structured notice payload that the UI adapter renders as a banner and
+        warning toast. Generation later reuses the existing staged copy instead
+        of writing a second file to ``artifacts/uploads/``.
 
-        Returns a ``gr.update`` for the duplicate banner: shown with a message
-        when the content is a known duplicate, hidden otherwise.
+        Returns a dict ``{"value": str, "visible": bool, ...}`` for the
+        duplicate banner: shown with ``message`` when the content is a known
+        duplicate, hidden otherwise.
         """
-        hidden = gr.update(value="", visible=False)
+        hidden = {"value": "", "visible": False}
         if video_file is None:
             return hidden
         try:
@@ -431,10 +453,6 @@ class PipelineService:
             f"it will not be copied to artifacts again.{minutes_hint} You can "
             "still generate notes from it."
         )
-        try:
-            gr.Warning(message)
-        except Exception:
-            pass
         safe_message = escape(message)
         banner_html = (
             "<div style='padding:10px 12px;border:1px solid #f0c36d;"
@@ -443,7 +461,7 @@ class PipelineService:
             f"{safe_message}"
             "</div>"
         )
-        return gr.update(value=banner_html, visible=True)
+        return {"value": banner_html, "visible": True, "message": message}
 
     @classmethod
     def _stage_video_copy(cls, source_path: Path) -> tuple[Path, dict | None]:
@@ -454,7 +472,7 @@ class PipelineService:
         reused instead of writing another copy, and duplicate metadata is
         returned so the caller can notify the user.
         """
-        uploads_dir = Path.cwd() / "artifacts" / "uploads"
+        uploads_dir = get_uploads_dir()
         uploads_dir.mkdir(parents=True, exist_ok=True)
 
         index = cls._load_upload_index()
@@ -1745,6 +1763,76 @@ class PipelineService:
 
         return f"{prefix}Meeting Chat ready."
 
+    def _persist_meeting_evidence(
+        self,
+        *,
+        minutes_dir: Path,
+        minutes_path: Path,
+        images_dir: Path,
+        stem: str,
+        is_transcript_only: bool,
+        info: dict,
+        tx: dict,
+        saved_transcript: str,
+        frames: list[dict],
+        screenshots_dir: str | None,
+        notes_style: str,
+        output_language: str,
+        generated_at: str,
+    ) -> Path:
+        """Persist structured Transcript and Screenshot OCR evidence alongside `.minutes.md`."""
+        screenshots_evidence: list[dict[str, Any]] = []
+        if frames:
+            shot_dir = images_dir / stem
+            for i, frame in enumerate(frames):
+                raw_index = frame.get("index")
+                idx = int(raw_index) if raw_index is not None else (i + 1)
+                image_path = shot_dir / f"screenshot_{idx:02d}.jpg"
+                timestamp = str(frame.get("time_str") or "").strip()
+                if not timestamp and frame.get("time_seconds") is not None:
+                    timestamp = self.video_service.format_duration(float(frame["time_seconds"]))
+                screenshots_evidence.append(
+                    {
+                        "index": idx,
+                        "timestamp": timestamp,
+                        "image_path": str(image_path),
+                        "ocr_text": (frame.get("ocr_text") or "").strip(),
+                        "keywords": list(frame.get("ocr_keywords") or []),
+                    }
+                )
+
+        evidence_transcript_path: str | None = None
+        evidence_transcript_text: str | None = None
+        if is_transcript_only:
+            evidence_transcript_text = saved_transcript
+        else:
+            raw_tx_path = str(tx.get("transcript_path") or "").strip()
+            candidate_tx = Path(raw_tx_path) if raw_tx_path else None
+            if candidate_tx is not None and candidate_tx.is_file():
+                evidence_transcript_path = str(candidate_tx)
+            else:
+                evidence_transcript_text = saved_transcript
+
+        evidence_payload = {
+            "schema_version": 1,
+            "source_type": "transcript" if is_transcript_only else "recording",
+            "source_filename": str(info.get("filename", "")),
+            "minutes_file": minutes_path.name,
+            "transcript_path": evidence_transcript_path,
+            "transcript_text": evidence_transcript_text,
+            "screenshots_dir": screenshots_dir,
+            "screenshots": screenshots_evidence,
+            "notes_style": str(notes_style or "Executive Summary"),
+            "output_language": str(output_language or "English"),
+            "generated_at": generated_at,
+        }
+        evidence_path = minutes_dir / f"{stem}.evidence.json"
+        evidence_path.write_text(
+            json.dumps(evidence_payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return evidence_path
+
     @staticmethod
     def build_meeting_context(
         *,
@@ -1757,6 +1845,7 @@ class PipelineService:
         notes_style: str,
         raw_notes: str = "",
         screenshots_dir: str | Path | None = None,
+        evidence_path: str | Path | None = None,
         model: str = "",
         generation_id: str | None = None,
         version_number: int = 1,
@@ -1787,6 +1876,11 @@ class PipelineService:
             if screenshots_dir is not None and str(screenshots_dir).strip()
             else None
         )
+        clean_evidence_path = (
+            str(evidence_path)
+            if evidence_path is not None and str(evidence_path).strip()
+            else None
+        )
         clean_output_language = str(output_language or "English")
         clean_notes_style = str(notes_style or "Executive Summary")
         clean_source_label = str(transcript_source_label or "transcript")
@@ -1809,6 +1903,7 @@ class PipelineService:
             markdown_notes=(markdown_notes or "").strip(),
             raw_notes=(raw_notes or "").strip(),
             screenshots_dir=clean_screenshots_dir,
+            evidence_path=clean_evidence_path,
             transcript_evidence=(transcript_evidence or "").strip(),
             transcript_source_label=clean_source_label,
             frames_metadata=frames_metadata,
@@ -1835,7 +1930,7 @@ class PipelineService:
         output_language,
         transcript_file=None,
         reasoning_effort=None,
-        progress=gr.Progress(track_tqdm=False),
+        progress: Callable[..., Any] | None = None,
         *,
         return_context: bool = False,
         include_context: bool = False,
@@ -1876,7 +1971,7 @@ class PipelineService:
         output_language,
         transcript_file=None,
         reasoning_effort=None,
-        progress=gr.Progress(track_tqdm=False),
+        progress: Callable[..., Any] | None = None,
     ):
         """Run the pipeline and return the 5-tuple including ``MeetingContext``."""
         return self.run_pipeline(
@@ -1905,14 +2000,16 @@ class PipelineService:
         notes_style,
         output_language,
         transcript_file=None,
-        progress=gr.Progress(track_tqdm=False),
+        progress: Callable[..., Any] | None = None,
     ):
         if video_file is None and transcript_file is None:
-            raise gr.Error("Please upload a video file or a transcript file first.")
+            raise MeetingNotesError("Please upload a video file or a transcript file first.")
         if not base_url.strip():
-            raise gr.Error("LLM base URL is required.")
+            raise MeetingNotesError("LLM base URL is required.")
         if not model.strip():
-            raise gr.Error("Model name is required.")
+            raise MeetingNotesError("Model name is required.")
+
+        progress = progress or _noop_progress
 
         is_transcript_only = transcript_file is not None and video_file is None
         staged_video_path: Path | None = None
@@ -1945,14 +2042,14 @@ class PipelineService:
         else:
             source_video_path = self._resolve_input_video_path(video_file)
             if not source_video_path.exists():
-                raise gr.Error(f"Uploaded video path does not exist: {source_video_path}")
+                raise MeetingNotesError(f"Uploaded video path does not exist: {source_video_path}")
 
             progress(0.03, desc="Preparing uploaded video...")
             try:
                 staged_video_path, _duplicate_info = self._stage_video_copy(source_video_path)
             except PermissionError as e:
-                raise gr.Error(
-                    "Cannot read the uploaded video from Gradio temporary storage on Windows. "
+                raise MeetingNotesError(
+                    "Cannot read the uploaded video from temporary storage on Windows. "
                     "Please re-upload the file and try again."
                 ) from e
 
@@ -1998,12 +2095,7 @@ class PipelineService:
 
             def _audio_branch() -> dict:
                 if self.video_service.is_gemini_transcribe_model(transcribe_model):
-                    transcribe_api_key = (
-                        os.getenv("LLM_TRANSCRIBE_API_KEY", "").strip()
-                        or os.getenv("GEMINI_API_KEY", "").strip()
-                        or os.getenv("GOOGLE_API_KEY", "").strip()
-                        or api_key
-                    )
+                    transcribe_api_key = env_first(*GEMINI_API_KEY_KEYS) or api_key
                 else:
                     transcribe_api_key = os.getenv("LLM_TRANSCRIBE_API_KEY", "").strip() or api_key
                 return self.video_service.transcribe_video_chunked(
@@ -2161,7 +2253,7 @@ class PipelineService:
         progress(0.83, desc="Building HTML output...")
         html_notes = self.notes_service.build_html_notes(raw_notes, frames, info, model)
 
-        minutes_dir = Path.cwd() / "artifacts" / "meeting_minutes"
+        minutes_dir = get_minutes_dir()
         minutes_dir.mkdir(parents=True, exist_ok=True)
         images_dir = minutes_dir / "images"
         stem = info["filename"].rsplit(".", 1)[0]
@@ -2176,6 +2268,8 @@ class PipelineService:
         else:
             transcript_manifest_display = Path(transcript_manifest_value).name
 
+        generated_at = datetime.now().isoformat()
+
         minutes_doc = (
             f"# Meeting Minutes\n\n"
             + (f"source_transcript: {info['filename']}\n" if is_transcript_only else f"source_video: {info['filename']}\n")
@@ -2185,7 +2279,7 @@ class PipelineService:
             + f"screenshot_interval_seconds: {interval_seconds}\n"
             + f"max_screenshots: {max_frames}\n"
             + f"screenshots_captured: {len(frames)}\n"
-            + f"generated_at: {datetime.now().isoformat()}\n\n"
+            + f"generated_at: {generated_at}\n\n"
             + markdown_body
             + (
                 "\n\n## Screenshot Alignment Checks\n\n"
@@ -2201,7 +2295,9 @@ class PipelineService:
             self._record_minutes_for_video(staged_video_path, minutes_path.name)
 
         out_name = info["filename"].rsplit(".", 1)[0] + "_meeting_notes.html"
-        out_path = os.path.join(tempfile.gettempdir(), out_name)
+        out_dir = html_output_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = str(out_dir / out_name)
         with open(out_path, "w", encoding="utf-8") as fh:
             fh.write(html_notes)
 
@@ -2252,6 +2348,21 @@ class PipelineService:
         )
 
         screenshots_dir = str(images_dir / stem) if frames else None
+        evidence_path = self._persist_meeting_evidence(
+            minutes_dir=minutes_dir,
+            minutes_path=minutes_path,
+            images_dir=images_dir,
+            stem=stem,
+            is_transcript_only=is_transcript_only,
+            info=info,
+            tx=tx,
+            saved_transcript=saved_transcript,
+            frames=frames,
+            screenshots_dir=screenshots_dir,
+            notes_style=notes_style,
+            output_language=output_language,
+            generated_at=generated_at,
+        )
         source_signature = self.compute_source_signature(
             video_file=staged_video_path if staged_video_path is not None else video_file,
             transcript_file=transcript_file,
@@ -2266,6 +2377,7 @@ class PipelineService:
             notes_style=notes_style,
             raw_notes=raw_notes,
             screenshots_dir=screenshots_dir,
+            evidence_path=evidence_path,
             model=model,
             source_signature=source_signature,
         )
@@ -2288,7 +2400,7 @@ class PipelineService:
         output_language,
         transcript_file=None,
         reasoning_effort=None,
-        progress=gr.Progress(track_tqdm=False),
+        progress: Callable[..., Any] | None = None,
         *,
         return_context: bool = False,
         include_context: bool = False,
@@ -2310,13 +2422,13 @@ class PipelineService:
                 return_context=return_context,
                 include_context=include_context,
             )
-        except gr.Error:
+        except MeetingNotesError:
             raise
         except TranscriptionConfigError as e:
-            raise gr.Error(str(e), title="Configuration error") from e
+            raise MeetingNotesError(str(e), title="Configuration error") from e
         except NoAudioStreamError as e:
-            # Surface as a Gradio pop-up instead of a raw ffmpeg dump in the notes pane.
-            raise gr.Error(NoAudioStreamError.USER_MESSAGE, title="No audio detected") from e
+            # Surface as a structured domain error instead of a raw ffmpeg dump in the notes pane.
+            raise MeetingNotesError(NoAudioStreamError.USER_MESSAGE, title="No audio detected") from e
         except Exception as e:
             msg = (
                 "Generation failed. You can upload again and retry.\n\n"
@@ -2344,7 +2456,7 @@ class PipelineService:
         output_language,
         transcript_file=None,
         reasoning_effort=None,
-        progress=gr.Progress(track_tqdm=False),
+        progress: Callable[..., Any] | None = None,
     ):
         """UI-safe wrapper returning the 5-tuple including ``MeetingContext``."""
         return self.run_pipeline_safe(
@@ -2398,7 +2510,7 @@ class PipelineService:
         """Load, normalize, resize, JPEG-encode a Chat Attachment, and compute vision tile tokens."""
         path = cls._resolve_qa_attachment_path(path_or_item)
         if path is None or not path.is_file():
-            raise gr.Error(f"Chat Attachment file could not be found: {path or path_or_item}")
+            raise MeetingNotesError(f"Chat Attachment file could not be found: {path or path_or_item}")
 
         try:
             with Image.open(path) as img:
@@ -2415,7 +2527,7 @@ class PipelineService:
                 else:
                     rgb = transposed.copy()
         except (UnidentifiedImageError, OSError, ValueError) as exc:
-            raise gr.Error(
+            raise MeetingNotesError(
                 f"Chat Attachment '{path.name}' could not be decoded as a valid image."
             ) from exc
 
@@ -2704,7 +2816,7 @@ class PipelineService:
                             )
                             has_image = True
                             continue
-                        except gr.Error:
+                        except MeetingNotesError:
                             pass
                     llm_parts.append({"type": "text", "text": "[User attached image]"})
                 else:
@@ -2722,7 +2834,7 @@ class PipelineService:
                         )
                         has_image = True
                         continue
-                    except gr.Error:
+                    except MeetingNotesError:
                         pass
                 llm_parts.append({"type": "text", "text": "[User attached image]"})
             elif hasattr(item, "text"):
@@ -3096,7 +3208,7 @@ class PipelineService:
         attachment_list = [a for a in (attachments or []) if a is not None]
         max_images = self._qa_max_images_per_turn()
         if len(attachment_list) > max_images:
-            raise gr.Error(
+            raise MeetingNotesError(
                 f"Too many Chat Attachments ({len(attachment_list)}). "
                 f"Please attach at most {max_images} images per turn."
             )
@@ -3315,13 +3427,13 @@ class PipelineService:
             return QAReplyResult(("", normalized_history), budget_report=None)
 
         if not self._is_valid_meeting_context(meeting_context):
-            raise gr.Error(
+            raise MeetingNotesError(
                 "Please generate meeting notes first before asking questions about the meeting."
             )
         if not (base_url or "").strip():
-            raise gr.Error("LLM base URL is required.")
+            raise MeetingNotesError("LLM base URL is required.")
         if not (model or "").strip():
-            raise gr.Error("Model name is required.")
+            raise MeetingNotesError("Model name is required.")
 
         assert isinstance(meeting_context, dict)
         effective_language = (
@@ -3358,13 +3470,13 @@ class PipelineService:
             if not self._is_vision_unsupported_error(exc):
                 raise
             if attachment_list:
-                raise gr.Error(
+                raise MeetingNotesError(
                     f"Model '{model}' does not support image Chat Attachments. "
                     "Please select a vision-capable model in Provider Settings or remove the Chat Attachment."
                 ) from exc
             stripped_history = self._strip_images_from_history(normalized_history)
             if stripped_history == normalized_history:
-                raise gr.Error(
+                raise MeetingNotesError(
                     f"Model '{model}' rejected the multimodal request. "
                     "Please check your model in Provider Settings and try again."
                 ) from exc
@@ -3449,7 +3561,7 @@ class PipelineService:
                 reasoning_effort=reasoning_effort,
                 attachments=attachment_list,
             )
-        except gr.Error as e:
+        except MeetingNotesError as e:
             msg = str(e)
         except Exception as e:
             msg = (
@@ -3469,6 +3581,15 @@ class PipelineService:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _resolve_vault_path(vault_path: str | Path | None) -> str | Path | None:
+        """Return explicit ``vault_path`` if non-blank, else ``default_obsidian_vault_path()``."""
+        if vault_path is not None:
+            raw = str(vault_path)
+            if "\x00" in raw or raw.strip():
+                return vault_path
+        return default_obsidian_vault_path() or None
+
+    @staticmethod
     def _validate_vault_path(vault_path: str | Path | None) -> Path:
         """Validate that ``vault_path`` is a non-empty, existing, writable directory.
 
@@ -3477,7 +3598,10 @@ class PipelineService:
         Provider calls or export writes occur.
         """
         if vault_path is None:
-            raise ValueError("Please enter or select an Obsidian vault folder path.")
+            raise ValueError(
+                "Please enter or select an Obsidian vault folder path, "
+                "or configure a default vault path (obsidian_vault_path / LLM_OBSIDIAN_VAULT_PATH)."
+            )
 
         raw = str(vault_path)
         if "\x00" in raw:
@@ -3485,7 +3609,10 @@ class PipelineService:
 
         stripped = raw.strip()
         if not stripped:
-            raise ValueError("Please enter or select an Obsidian vault folder path.")
+            raise ValueError(
+                "Please enter or select an Obsidian vault folder path, "
+                "or configure a default vault path (obsidian_vault_path / LLM_OBSIDIAN_VAULT_PATH)."
+            )
 
         vault_dir = Path(stripped).expanduser()
         if not vault_dir.exists():
@@ -4178,7 +4305,7 @@ class PipelineService:
 
     def prepare_obsidian_export(
         self,
-        vault_path: str | Path,
+        vault_path: str | Path | None = None,
         *,
         meeting_context: dict[str, Any] | None = None,
         notes_markdown: str | None = None,
@@ -4196,7 +4323,7 @@ class PipelineService:
         attachment_prefix: str | None = None,
     ) -> dict[str, Any]:
         """Validate vault, derive naming, inspect collision/screenshots without writing to disk."""
-        vault_dir = self._validate_vault_path(vault_path)
+        vault_dir = self._validate_vault_path(self._resolve_vault_path(vault_path))
 
         ctx = meeting_context if isinstance(meeting_context, dict) else {}
         resolved_notes = ""
@@ -4319,7 +4446,15 @@ class PipelineService:
         """Write Meeting Notes, Attachments, and optional FAQ into the Obsidian vault."""
         prep = dict(prepared) if isinstance(prepared, dict) else {}
 
-        raw_vault_path = vault_path if vault_path is not None else prep.get("vault_path")
+        if vault_path is not None and ("\x00" in str(vault_path) or str(vault_path).strip()):
+            raw_vault_path: str | Path | None = vault_path
+        else:
+            prep_vault = prep.get("vault_path")
+            raw_vault_path = (
+                prep_vault
+                if (prep_vault is not None and str(prep_vault).strip())
+                else self._resolve_vault_path(None)
+            )
         vault_dir = self._validate_vault_path(raw_vault_path)
 
         resolved_notes = ""

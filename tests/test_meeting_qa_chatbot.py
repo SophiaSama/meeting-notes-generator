@@ -4,23 +4,23 @@ from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import re
 from types import SimpleNamespace
 import uuid
 
-import gradio as gr
 import pytest
 
 from meeting_notes.pipeline import (
     MeetingContext,
+    MeetingNotesError,
     PipelineRunResult,
     PipelineService,
     QABudgetReport,
     QAReplyResult,
 )
-from meeting_notes.ui import MeetingNotesApp
 
 PROXY_ARGS = dict(
     base_url="http://localhost:4000",
@@ -229,7 +229,7 @@ def test_generate_then_query_transcript_only_flow(pipeline, tmp_path):
 
 @pytest.mark.parametrize("missing_ctx", [None, {}, {"markdown_notes": "   ", "transcript_evidence": ""}])
 def test_missing_context_guardrail_does_not_call_llm(pipeline, missing_ctx):
-    with pytest.raises(gr.Error, match="generate meeting notes first"):
+    with pytest.raises(MeetingNotesError, match="generate meeting notes first"):
         pipeline.query_meeting(
             "What were the action items?",
             [],
@@ -300,6 +300,9 @@ def test_empty_question_guardrail_leaves_history_unchanged_without_calling_llm(
 
 
 def test_ui_wiring_builds_chat_tab_and_state():
+    gr = pytest.importorskip("gradio")
+    from meeting_notes.ui import MeetingNotesApp
+
     app = MeetingNotesApp()
     assert isinstance(app.meeting_context_state, gr.State)
     assert isinstance(app.chatbot, gr.Chatbot)
@@ -634,13 +637,13 @@ def test_load_and_encode_qa_image_normalization_resize_tile_tokens_and_errors(tm
         assert rot_img.size == (400, 600)
     assert rot_tokens == 85 + 170 * 1 * 2
 
-    # 3. Missing and corrupt images raise gr.Error mentioning Chat Attachment
-    with pytest.raises(gr.Error, match="Chat Attachment"):
+    # 3. Missing and corrupt images raise MeetingNotesError mentioning Chat Attachment
+    with pytest.raises(MeetingNotesError, match="Chat Attachment"):
         PipelineService._load_and_encode_qa_image(str(tmp_path / "does_not_exist.png"))
 
     corrupt_path = tmp_path / "broken.png"
     corrupt_path.write_bytes(b"not-an-image")
-    with pytest.raises(gr.Error, match="Chat Attachment"):
+    with pytest.raises(MeetingNotesError, match="Chat Attachment"):
         PipelineService._load_and_encode_qa_image({"path": str(corrupt_path)})
 
 
@@ -681,8 +684,11 @@ def test_query_meeting_accepts_image_only_turn_and_stores_gradio_chatbot_format(
         {"role": "assistant", "content": reply},
     ]
     # Gradio 6.15.2 gr.Chatbot must accept the stored history without ValueError
-    postprocessed = gr.Chatbot().postprocess(updated_history)
-    assert len(postprocessed.root) == 2
+    if importlib.util.find_spec("gradio") is not None:
+        import gradio as gr
+
+        postprocessed = gr.Chatbot().postprocess(updated_history)
+        assert len(postprocessed.root) == 2
 
     sent_user_content = pipeline.llm_service.calls[-1]["messages"][-1]["content"]
     assert isinstance(sent_user_content, list)
@@ -710,7 +716,7 @@ def test_query_meeting_rejects_excess_chat_attachments(pipeline, tmp_path):
         notes_style="Executive Summary",
     )
 
-    with pytest.raises(gr.Error, match="Chat Attachment"):
+    with pytest.raises(MeetingNotesError, match="Chat Attachment"):
         pipeline.query_meeting(
             "Compare all five",
             [],

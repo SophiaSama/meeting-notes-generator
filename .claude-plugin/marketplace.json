@@ -1,0 +1,25 @@
+{
+  "name": "meeting-notes-helper",
+  "owner": {
+    "name": "Wang Ruiping",
+    "url": "https://github.com/SophiaSama"
+  },
+  "metadata": {
+    "description": "Self-hosted marketplace for the Meeting Notes Helper Claude Code plugin.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "meeting-notes-helper",
+      "source": "./",
+      "description": "Turn a meeting Recording or Transcript into structured Meeting Notes and answer questions in Meeting Chat using your configured Provider.",
+      "version": "0.1.0",
+      "author": {
+        "name": "Wang Ruiping",
+        "url": "https://github.com/SophiaSama"
+      },
+      "repository": "https://github.com/SophiaSama/meeting-notes-generator",
+      "license": "MIT"
+    }
+  ]
+}

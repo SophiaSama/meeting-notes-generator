@@ -5,10 +5,11 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import gradio as gr
 import pytest
 
-from meeting_notes.pipeline import PipelineService
+pytest.importorskip("gradio")
+
+from meeting_notes.pipeline import MeetingNotesError, PipelineService
 from meeting_notes.ui import MeetingNotesApp
 
 PROXY_ARGS = dict(
@@ -538,7 +539,7 @@ def test_global_reset_clears_context_and_blocks_subsequent_queries_without_llm_c
     assert reset_budget_status.get("value") == ""
 
     # Attempting to query after Reset triggers the missing-context guardrail without calling the LLM.
-    with pytest.raises(gr.Error, match="generate meeting notes first"):
+    with pytest.raises(MeetingNotesError, match="generate meeting notes first"):
         pipeline.query_meeting(
             "What did Eli say?",
             reset_chatbot,

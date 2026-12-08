@@ -151,8 +151,7 @@ class TestGenerateMeetingNotes:
 
         with patch.object(mcp_server, "_pipeline") as mock_pipeline, \
              patch("mcp_server._latest_minutes_path") as mock_latest, \
-             patch("mcp_server._resolve_llm_params") as mock_resolve, \
-             patch("gradio.Progress", return_value=MagicMock()):
+             patch("mcp_server._resolve_llm_params") as mock_resolve:
             mock_resolve.return_value = {
                 "base_url": "http://test", "api_key": "k", "model": "m",
             }
@@ -166,6 +165,9 @@ class TestGenerateMeetingNotes:
         assert data["screenshots_count"] == 2
         assert "html_path" in data
         assert "minutes_path" in data
+        assert "evidence_path" in data
+        assert "screenshots_dir" in data
+        assert mock_pipeline.run_pipeline.call_args.kwargs["progress"] is None
 
     def test_with_transcript_path_success(self, tmp_path):
         mock_pipeline_result = (
@@ -177,8 +179,7 @@ class TestGenerateMeetingNotes:
 
         with patch.object(mcp_server, "_pipeline") as mock_pipeline, \
              patch("mcp_server._latest_minutes_path") as mock_latest, \
-             patch("mcp_server._resolve_llm_params") as mock_resolve, \
-             patch("gradio.Progress", return_value=MagicMock()):
+             patch("mcp_server._resolve_llm_params") as mock_resolve:
             mock_resolve.return_value = {
                 "base_url": "http://test", "api_key": "k", "model": "m",
             }
@@ -191,11 +192,12 @@ class TestGenerateMeetingNotes:
         assert data["markdown_notes"] == "# Transcript Notes"
         assert data["screenshots_count"] == 0
         assert data["minutes_path"] == ""
+        assert data["evidence_path"] == ""
+        assert data["screenshots_dir"] is None
 
     def test_pipeline_exception_returns_error(self):
         with patch.object(mcp_server, "_pipeline") as mock_pipeline, \
-             patch("mcp_server._resolve_llm_params") as mock_resolve, \
-             patch("gradio.Progress", return_value=MagicMock()):
+             patch("mcp_server._resolve_llm_params") as mock_resolve:
             mock_resolve.return_value = {
                 "base_url": "http://test", "api_key": "k", "model": "m",
             }
@@ -212,8 +214,7 @@ class TestGenerateMeetingNotes:
 
         with patch.object(mcp_server, "_pipeline") as mock_pipeline, \
              patch("mcp_server._latest_minutes_path") as mock_latest, \
-             patch("mcp_server._resolve_llm_params") as mock_resolve, \
-             patch("gradio.Progress", return_value=MagicMock()):
+             patch("mcp_server._resolve_llm_params") as mock_resolve:
             mock_resolve.return_value = {
                 "base_url": "u", "api_key": "k", "model": "m",
             }
@@ -955,4 +956,30 @@ class TestExportToObsidian:
         assert (tdir / "attachment" / "new_01.jpg").is_file()
         assert not faq_file.exists()
         assert personal_file.read_text(encoding="utf-8") == "do not touch"
+
+
+class TestPackageEntrypointAndShim:
+    """Verify meeting_notes.mcp_server and root mcp_server.py shim parity."""
+
+    def test_root_shim_reexports_package_module(self):
+        import meeting_notes.mcp_server as pkg_mcp
+
+        assert mcp_server.mcp is pkg_mcp.mcp
+        assert mcp_server._pipeline is pkg_mcp._pipeline
+        assert mcp_server._llm is pkg_mcp._llm
+        assert mcp_server._video is pkg_mcp._video
+        assert mcp_server._notes is pkg_mcp._notes
+        assert mcp_server._resolve_llm_params is pkg_mcp._resolve_llm_params
+        assert mcp_server.ProxyDefaults is pkg_mcp.ProxyDefaults
+        assert mcp_server.main is pkg_mcp.main
+
+    def test_main_help_exits_zero(self, capsys):
+        import meeting_notes.mcp_server as pkg_mcp
+
+        with pytest.raises(SystemExit) as exc_info:
+            pkg_mcp.main(["--help"])
+        assert exc_info.value.code == 0
+        captured = capsys.readouterr()
+        assert "meeting-notes-mcp" in captured.out
+        assert "--sse" in captured.out
 

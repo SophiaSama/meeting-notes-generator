@@ -11,12 +11,11 @@ import json
 import re
 from pathlib import Path
 
-import gradio as gr
 import pytest
 from PIL import Image
 
 from meeting_notes.llm import LLMOutputLimitError, LLMResponse
-from meeting_notes.pipeline import PipelineService
+from meeting_notes.pipeline import MeetingNotesError, PipelineService
 
 PROXY_ARGS = dict(
     base_url="http://localhost:4000",
@@ -287,7 +286,7 @@ def test_pipeline_ocr_disabled_by_default(monkeypatch, pipeline, synthetic_video
 
 @pytest.mark.e2e
 def test_pipeline_rejects_missing_video(pipeline):
-    with pytest.raises(gr.Error):
+    with pytest.raises(MeetingNotesError):
         pipeline.run_pipeline(
             None,
             PROXY_ARGS["base_url"], PROXY_ARGS["api_key"], PROXY_ARGS["model"],
@@ -298,7 +297,7 @@ def test_pipeline_rejects_missing_video(pipeline):
 
 @pytest.mark.e2e
 def test_pipeline_rejects_blank_base_url(pipeline, synthetic_video):
-    with pytest.raises(gr.Error):
+    with pytest.raises(MeetingNotesError):
         pipeline.run_pipeline(
             str(synthetic_video),
             "   ", PROXY_ARGS["api_key"], PROXY_ARGS["model"],
@@ -934,9 +933,7 @@ def test_document_model_ocr_processes_frames_in_parallel_and_preserves_contextva
 
 @pytest.mark.e2e
 def test_run_pipeline_safe_pops_up_no_audio_detected_error(pipeline, synthetic_video):
-    """A video without an audio track must raise a gr.Error pop-up, not a raw ffmpeg dump."""
-    import gradio as gr
-
+    """A video without an audio track must raise a structured MeetingNotesError, not a raw ffmpeg dump."""
     from meeting_notes.video import NoAudioStreamError
 
     def no_audio(*args, **kwargs):
@@ -944,7 +941,7 @@ def test_run_pipeline_safe_pops_up_no_audio_detected_error(pipeline, synthetic_v
 
     pipeline.video_service.transcribe_video_chunked = no_audio
 
-    with pytest.raises(gr.Error) as exc_info:
+    with pytest.raises(MeetingNotesError) as exc_info:
         pipeline.run_pipeline_safe(
             str(synthetic_video),
             PROXY_ARGS["base_url"],
@@ -965,7 +962,7 @@ def test_run_pipeline_safe_pops_up_no_audio_detected_error(pipeline, synthetic_v
 def test_run_pipeline_safe_pops_up_transcription_config_error(
     monkeypatch, pipeline, synthetic_video
 ):
-    """Misconfigured non-Gemini transcription model must raise a clear gr.Error pop-up."""
+    """Misconfigured non-Gemini transcription model must raise a clear MeetingNotesError."""
     from meeting_notes.video import VideoService
 
     monkeypatch.setenv("LLM_TRANSCRIBE_MODEL", "gpt-4o-transcribe")
@@ -973,7 +970,7 @@ def test_run_pipeline_safe_pops_up_transcription_config_error(
     real_vs = VideoService(pipeline.llm_service)
     monkeypatch.setattr(pipeline, "video_service", real_vs)
 
-    with pytest.raises(gr.Error) as exc_info:
+    with pytest.raises(MeetingNotesError) as exc_info:
         pipeline.run_pipeline_safe(
             str(synthetic_video),
             PROXY_ARGS["base_url"],
@@ -986,6 +983,7 @@ def test_run_pipeline_safe_pops_up_transcription_config_error(
             return_context=True,
         )
 
+    assert exc_info.value.title == "Configuration error"
     assert "LLM_TRANSCRIBE_BASE_URL" in str(exc_info.value.message)
     assert "gemini-3.5-transcribe" in str(exc_info.value.message)
 
@@ -1021,4 +1019,28 @@ def test_pipeline_audio_branch_resolves_gemini_key_over_chat_key(
 
     assert captured_kwargs.get("api_key") == "AIzaSy-transcribe-gemini-key"
     assert captured_kwargs.get("transcribe_model") == "gemini-3.5-transcribe"
+
+
+@pytest.mark.e2e
+def test_pipeline_accepts_plain_progress_callable(pipeline, synthetic_video):
+    """PipelineService accepts a plain (fraction, desc='') progress callback without Gradio."""
+    events: list[tuple[float, str]] = []
+
+    def on_progress(fraction: float, desc: str = "") -> None:
+        events.append((fraction, desc))
+
+    pipeline.run_pipeline(
+        str(synthetic_video),
+        PROXY_ARGS["base_url"],
+        PROXY_ARGS["api_key"],
+        PROXY_ARGS["model"],
+        interval_seconds=2,
+        max_frames=8,
+        notes_style="Executive Summary",
+        output_language="English",
+        progress=on_progress,
+    )
+
+    assert len(events) >= 3
+    assert events[-1] == (1.0, "Done!")
 

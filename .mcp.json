@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "meeting-notes-helper": {
+      "type": "stdio",
+      "command": "${CLAUDE_PLUGIN_ROOT}/hooks/run-mcp.sh",
+      "args": [],
+      "env": {
+        "MEETING_NOTES_DATA_DIR": "${CLAUDE_PLUGIN_DATA}",
+        "CLAUDE_PLUGIN_ROOT": "${CLAUDE_PLUGIN_ROOT}",
+        "CLAUDE_PLUGIN_DATA": "${CLAUDE_PLUGIN_DATA}"
+      }
+    }
+  }
+}

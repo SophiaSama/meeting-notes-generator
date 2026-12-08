@@ -38,10 +38,49 @@ jobs:
           enable-cache: true
 
       - name: Install Python dependencies
-        run: uv sync --frozen
+        run: uv sync --frozen --extra ui
 
       - name: Run pytest suite
-        run: uv run pytest
+        run: uv run --no-sync pytest
+
+  test-lean:
+    name: Lean Core & MCP Tests (No UI / No Gradio)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ffmpeg \
+            libgl1 \
+            libglib2.0-0 \
+            tesseract-ocr
+
+      - name: Set up uv and Python 3.13
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install core dependencies without UI extra
+        run: uv sync --frozen
+
+      - name: Verify Gradio is absent and core/MCP entrypoints import
+        run: |
+          uv run --no-sync python -c "import importlib.util; assert importlib.util.find_spec('gradio') is None, 'gradio must not be installed in lean core env'"
+          uv run --no-sync python -c "import meeting_notes, meeting_notes.pipeline, meeting_notes.mcp_server, mcp_server"
+          uv run --no-sync meeting-notes-mcp --help
+
+      - name: Run headless core and MCP pytest suite
+        run: |
+          uv run --no-sync pytest \
+            --ignore=tests/test_ui_handlers.py \
+            --ignore=tests/test_theme_e2e.py \
+            --ignore=tests/test_obsidian_ui_e2e.py \
+            --ignore=tests/test_m4_empirical_challenge.py
 
   docker:
     name: Docker Build & Compose Check

@@ -18,7 +18,7 @@ import gradio as gr
 
 from .llm import REASONING_EFFORT_CHOICES, LLMService
 from .notes import NotesService
-from .pipeline import MeetingContext, PipelineService
+from .pipeline import MeetingContext, MeetingNotesError, PipelineService
 from .themes import (
     APPLY_THEME_JS,
     DEFAULT_THEME,
@@ -1001,7 +1001,26 @@ class MeetingNotesApp:
     def _on_video_input_change(self, video_path, transcript_file=None):
         """Handle upload updates in one callback to avoid extra duplicate work."""
         hide_controls = self._should_hide_capture_controls(video_path, transcript_file)
-        duplicate_banner_update = self.pipeline_service.check_upload_for_duplicate(video_path)
+        duplicate_result = self.pipeline_service.check_upload_for_duplicate(video_path)
+        if isinstance(duplicate_result, dict):
+            is_dup_visible = bool(duplicate_result.get("visible"))
+            dup_message = duplicate_result.get("message")
+            if is_dup_visible and dup_message:
+                try:
+                    gr.Warning(dup_message)
+                except Exception:
+                    pass
+            duplicate_banner_update = (
+                duplicate_result
+                if "__type__" in duplicate_result
+                else gr.update(
+                    value=duplicate_result.get("value", ""),
+                    visible=is_dup_visible,
+                )
+            )
+        else:
+            duplicate_banner_update = duplicate_result
+
         if isinstance(duplicate_banner_update, dict) and duplicate_banner_update.get("visible"):
             return (
                 gr.update(visible=not hide_controls),
@@ -1158,6 +1177,11 @@ class MeetingNotesApp:
             return f"path:transcript:{tx_path or str(transcript_file).strip()}"
         return ""
 
+    @staticmethod
+    def _to_gradio_error(exc: MeetingNotesError) -> gr.Error:
+        """Translate a core ``MeetingNotesError`` into a ``gr.Error`` at the UI seam."""
+        return gr.Error(str(exc), title=exc.title)
+
     def _on_generate_click(
         self,
         video_file,
@@ -1232,6 +1256,10 @@ class MeetingNotesApp:
             if not self.pipeline_service._is_valid_meeting_context(meeting_context):
                 meeting_context = None
                 error_msg = notes_text or "Generation failed without returning valid meeting context."
+        except MeetingNotesError as exc:
+            translated = self._to_gradio_error(exc)
+            meeting_context = None
+            error_msg = str(exc) or str(translated)
         except (gr.Error, Exception) as exc:
             meeting_context = None
             error_msg = str(exc)
@@ -2703,3 +2731,14 @@ class MeetingNotesApp:
             share=False,
             show_error=True,
         )
+
+
+def main() -> None:
+    """Launch the Meeting Notes Helper Gradio web UI."""
+    setup_runtime_environment()
+    app = MeetingNotesApp()
+    app.launch()
+
+
+if __name__ == "__main__":
+    main()

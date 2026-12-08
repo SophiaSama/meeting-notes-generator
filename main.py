@@ -1,13 +1,8 @@
-from meeting_notes.bootstrap import setup_runtime_environment
+"""Backward-compatible root entrypoint shim for ``meeting_notes.ui``."""
 
-setup_runtime_environment()
+from meeting_notes.ui import MeetingNotesApp, main
 
-from meeting_notes.ui import MeetingNotesApp
-
-
-def main() -> None:
-    app = MeetingNotesApp()
-    app.launch()
+__all__ = ["MeetingNotesApp", "main"]
 
 
 if __name__ == "__main__":

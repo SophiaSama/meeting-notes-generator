@@ -16,6 +16,12 @@ from pathlib import Path
 import cv2
 from PIL import Image
 
+from .bootstrap import (
+    API_KEY_KEYS,
+    GEMINI_API_KEY_KEYS,
+    env_first,
+    transcripts_dir as get_transcripts_dir,
+)
 from .llm import LLMService
 
 logger = logging.getLogger(__name__)
@@ -85,12 +91,7 @@ class VideoService:
         """Construct a Google GenAI Client for native Gemini transcription."""
         from google import genai
 
-        effective_key = (
-            (api_key or "").strip()
-            or os.getenv("LLM_TRANSCRIBE_API_KEY", "").strip()
-            or os.getenv("GEMINI_API_KEY", "").strip()
-            or os.getenv("GOOGLE_API_KEY", "").strip()
-        )
+        effective_key = (api_key or "").strip() or env_first(*GEMINI_API_KEY_KEYS)
         if effective_key:
             client = genai.Client(api_key=effective_key)
         else:
@@ -328,8 +329,7 @@ class VideoService:
         expected_chunks = len(chunk_windows)
 
         video = Path(video_path)
-        artifacts_dir = Path.cwd() / "artifacts"
-        transcripts_dir = artifacts_dir / "transcripts"
+        transcripts_dir = get_transcripts_dir()
         transcripts_dir.mkdir(parents=True, exist_ok=True)
 
         transcript_path = transcripts_dir / f"{video.stem}.transcript.txt"
@@ -343,12 +343,7 @@ class VideoService:
         if is_gemini:
             # If a generic api_key was passed in (e.g. from chat LLM settings),
             # prefer dedicated transcription/Gemini env keys if present.
-            gemini_key = (
-                os.getenv("LLM_TRANSCRIBE_API_KEY", "").strip()
-                or os.getenv("GEMINI_API_KEY", "").strip()
-                or os.getenv("GOOGLE_API_KEY", "").strip()
-                or (api_key or "").strip()
-            )
+            gemini_key = env_first(*GEMINI_API_KEY_KEYS) or (api_key or "").strip()
             client = self.build_gemini_client(api_key=gemini_key)
         else:
             effective_base_url = (
@@ -358,8 +353,7 @@ class VideoService:
             effective_api_key = (
                 (api_key or "").strip()
                 or os.getenv("LLM_TRANSCRIBE_API_KEY", "").strip()
-                or os.getenv("LLM_API_KEY", "").strip()
-                or os.getenv("OPENAI_API_KEY", "").strip()
+                or env_first(*API_KEY_KEYS)
             )
             client = self.llm_service.build_client(effective_base_url, effective_api_key)
 

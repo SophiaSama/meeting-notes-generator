@@ -10,7 +10,12 @@ import pytest
 import meeting_notes.llm as llm_module
 from meeting_notes.llm import LLMOutputLimitError, LLMResponse, LLMService
 from meeting_notes.notes import NotesService
-from meeting_notes.pipeline import PipelineService, QABudgetReport, QAReplyResult
+from meeting_notes.pipeline import (
+    MeetingNotesError,
+    PipelineService,
+    QABudgetReport,
+    QAReplyResult,
+)
 from meeting_notes.video import VideoService
 
 PROXY_ARGS = dict(
@@ -1039,7 +1044,6 @@ def test_oversized_current_attachment_sends_anyway_with_budget_limit_reached(
 def test_vision_unsupported_error_surfaces_inline_on_new_attachment_and_retries_stripped_on_followup(
     pipeline, tmp_path
 ):
-    import gradio as gr
     from PIL import Image
 
     ctx = _sample_meeting_context()
@@ -1077,7 +1081,7 @@ def test_vision_unsupported_error_surfaces_inline_on_new_attachment_and_retries_
     assert safe_hist[0]["content"] == [{"path": str(img_path)}, "Read this slide"]
     assert safe_hist[1]["content"] == safe_reply
 
-    with pytest.raises(gr.Error, match="Provider Settings"):
+    with pytest.raises(MeetingNotesError, match="Provider Settings"):
         pipeline.query_meeting(
             "Read this slide",
             [],

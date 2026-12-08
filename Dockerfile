@@ -22,7 +22,11 @@ USER appuser
 
 # Install Python dependencies first so Docker can cache this layer.
 COPY --chown=appuser:appuser pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev
+RUN uv sync --frozen --no-dev --extra ui --no-install-project
+
+# Prevent runtime `uv run` calls from re-syncing and stripping `--extra ui`
+# (and README.md is excluded via .dockerignore).
+ENV UV_NO_SYNC=1
 
 # Copy application code.
 COPY --chown=appuser:appuser meeting_notes/ meeting_notes/

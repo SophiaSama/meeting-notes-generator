@@ -11,7 +11,6 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
-import gradio as gr
 import pytest
 from PIL import Image
 
@@ -348,6 +347,8 @@ def _write_test_jpegs(directory: Path, count: int = 2) -> Path:
 def test_prepare_obsidian_export_validates_vault_before_provider_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_OBSIDIAN_VAULT_PATH", raising=False)
+    monkeypatch.delenv("LLM_OBSIDIAN_VAULT_PATH", raising=False)
     pipeline = _make_obsidian_pipeline()
     regular_file = tmp_path / "vault.txt"
     regular_file.write_text("not a dir", encoding="utf-8")
@@ -1311,7 +1312,7 @@ def test_prepare_obsidian_export_filters_real_query_meeting_safe_gr_error_and_ex
     # 1. Missing context -> unquoted inline placeholder
     _, hist = pipeline.query_meeting_safe("Failed Q1 missing ctx?", [], None, **PROXY_ARGS)
 
-    # 2. Missing base_url -> gr.Error.__str__ repr()-quoted "'LLM base URL is required.'"
+    # 2. Missing base_url -> unquoted MeetingNotesError message
     _, hist = pipeline.query_meeting_safe(
         "Failed Q2 missing base_url?",
         hist,
@@ -1320,9 +1321,9 @@ def test_prepare_obsidian_export_filters_real_query_meeting_safe_gr_error_and_ex
         PROXY_ARGS["api_key"],
         PROXY_ARGS["model"],
     )
-    assert hist[-1]["content"] == repr("LLM base URL is required.")
+    assert hist[-1]["content"] == "LLM base URL is required."
 
-    # 3. Missing model -> gr.Error.__str__ repr()-quoted "'Model name is required.'"
+    # 3. Missing model -> unquoted MeetingNotesError message
     _, hist = pipeline.query_meeting_safe(
         "Failed Q3 missing model?",
         hist,
@@ -1331,7 +1332,7 @@ def test_prepare_obsidian_export_filters_real_query_meeting_safe_gr_error_and_ex
         PROXY_ARGS["api_key"],
         "",
     )
-    assert hist[-1]["content"] == repr("Model name is required.")
+    assert hist[-1]["content"] == "Model name is required."
 
     # 4. Runtime exception -> "Unable to answer the question right now...\n\nError: RuntimeError: ..."
     original_call_llm = pipeline.llm_service.call_llm
@@ -1348,16 +1349,16 @@ def test_prepare_obsidian_export_filters_real_query_meeting_safe_gr_error_and_ex
     )
     monkeypatch.setattr(pipeline.llm_service, "call_llm", original_call_llm)
 
-    # 5. Direct gr.Error with escaped quotes and newline inside repr()
+    # 5. Direct repr()-quoted error strings with escaped quotes and newline inside repr()
     hist_with_escaped = [
         *hist,
         {"role": "user", "content": "Failed Q5 multiline repr?"},
         {
             "role": "assistant",
-            "content": str(gr.Error('Error: ConnectionError: It\'s "refused"\nRetry')),
+            "content": repr('Error: ConnectionError: It\'s "refused"\nRetry'),
         },
         {"role": "user", "content": "Failed Q6 blank repr?"},
-        {"role": "assistant", "content": str(gr.Error("  \n\t  "))},
+        {"role": "assistant", "content": repr("  \n\t  ")},
     ]
 
     pipeline.llm_service.calls.clear()
@@ -1567,6 +1568,39 @@ def test_export_to_obsidian_cleanly_removes_stale_faq_directory_on_overwrite(
     assert faq_dir.is_file()
     assert faq_dir.read_text(encoding="utf-8").strip() == "## Replaced FAQ\n\n### Q?\nA."
     assert (target_dir / "keep_me.md").read_text(encoding="utf-8") == "User note"
+
+
+def test_prepare_obsidian_export_filters_real_gradio_error_repr_outputs(tmp_path: Path):
+    """Explicit gr.Error.__str__() repr-wrapped error messages are filtered when Gradio is installed."""
+    gr = pytest.importorskip("gradio")
+    pipeline = _make_obsidian_pipeline(reply="## FAQ\n\n### Q?\nAnswer.")
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    ctx = MeetingContext(
+        markdown_notes="# Sync\nNotes.",
+        raw_notes="# Sync\nNotes.",
+        transcript_evidence="[00:01] Alice spoke.",
+        output_language="English",
+    )
+
+    hist = [
+        {"role": "user", "content": "Failed multiline gr.Error?"},
+        {
+            "role": "assistant",
+            "content": str(gr.Error('Error: ConnectionError: It\'s "refused"\nRetry')),
+        },
+        {"role": "user", "content": "Failed blank gr.Error?"},
+        {"role": "assistant", "content": str(gr.Error("  \n\t  "))},
+    ]
+
+    prep = pipeline.prepare_obsidian_export(
+        vault,
+        meeting_context=ctx,
+        chat_history=hist,
+        **PROXY_ARGS,
+    )
+    assert prep["faq_markdown"] is None
+    assert pipeline.llm_service.calls == []
 
 
 

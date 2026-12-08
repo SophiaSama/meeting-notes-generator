@@ -8,7 +8,7 @@
 
 **Meeting Notes Helper** is a multimodal meeting intelligence tool and local Gradio application that transforms meeting Recordings or Transcripts into structured Meeting Notes (rendered HTML, Markdown, and downloadable export) and enables grounded **Meeting Chat** using any OpenAI-compatible Provider and native Google Gemini or OpenAI-compatible audio transcription.
 
-It also provides a first-class **Model Context Protocol (MCP)** server, enabling AI assistants such as Claude Desktop, VS Code Copilot, and Cursor to execute the entire meeting analysis pipeline programmatically.
+It also ships as a **Claude Code Plugin** (with inline Skills and isolated runtime provisioning) and provides a first-class **Model Context Protocol (MCP)** server, enabling AI assistants such as Claude Code, Claude Desktop, VS Code Copilot, and Cursor to execute the entire meeting analysis workflow programmatically.
 
 ---
 
@@ -114,24 +114,39 @@ flowchart TD
 
 ```text
 meeting-notes-generator/
+├── .claude-plugin/             # Claude Code plugin and marketplace manifests
+│   ├── marketplace.json
+│   └── plugin.json
 ├── .github/
 │   └── workflows/
 │       └── ci.yml              # GitHub Actions CI (pytest + Docker build & compose check)
 ├── artifacts/                  # Generated runtime artifacts (git-ignored)
-│   ├── meeting_minutes/        # Markdown Meeting Notes (*.minutes.md)
+│   ├── meeting_minutes/        # Markdown Meeting Notes (*.minutes.md, *.evidence.json)
 │   ├── transcripts/            # Chunk transcripts, full text, and manifests
 │   └── uploads/                # Staged uploads and .upload_index.json
 ├── docs/                       # Technical documentation and ADRs
 │   └── kimi-reasoning-response-handling.md
+├── hooks/                      # Claude Code SessionStart provisioning & MCP launcher
+│   ├── hooks.json
+│   ├── run-mcp.sh
+│   └── session-start.sh
 ├── meeting_notes/              # Core application package
 │   ├── __init__.py
 │   ├── bootstrap.py            # Runtime configuration and environment loading
 │   ├── llm.py                  # LLM, Batch, and Audio client service
+│   ├── mcp_server.py           # FastMCP server exposing tools and resources
 │   ├── notes.py                # Markdown to HTML Meeting Notes generator
 │   ├── pipeline.py             # Main processing pipeline & Meeting Chat service
 │   ├── ui.py                   # Gradio Web UI definition & Meeting Chat wiring
 │   ├── video.py                # Video extraction, Gemini/OpenAI audio transcription
 │   └── views.py                # Pure presentation view helpers & ResultsPaneState
+├── skills/                     # Inline Claude Code Skills
+│   ├── export-obsidian/
+│   │   └── SKILL.md
+│   ├── generate-notes/
+│   │   └── SKILL.md
+│   └── meeting-chat/
+│       └── SKILL.md
 ├── specs/                      # Feature specifications
 │   ├── meeting-qa-chatbot.md   # Meeting Q&A Chatbot specification
 │   ├── polished-ui.md          # Polished UI specification
@@ -328,6 +343,75 @@ docker run -p 7860:7860 --env-file .env -v $(pwd)/artifacts:/app/artifacts meeti
 
 ---
 
+## Claude Code Plugin
+
+**Meeting Notes Helper** is packaged at the repository root as a native Claude Code plugin (`.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json`) with automatic virtual environment provisioning, isolated plugin storage, MCP tools and resources, and 3 inline Skills.
+
+### Prerequisites
+
+- **`uv`**: Required by the `SessionStart` hook (`hooks/session-start.sh`) and MCP launcher (`hooks/run-mcp.sh`) to provision a lightweight, Gradio-free Python environment into `${CLAUDE_PLUGIN_DATA}/venv`. Install from [Astral uv](https://docs.astral.sh/uv/getting-started/installation/).
+- **`ffmpeg`**: Required for **Recording** audio slicing and **Screenshot** extraction (`imageio-ffmpeg` provides a Python fallback if system `ffmpeg` is absent).
+
+### Installation
+
+#### GitHub Marketplace (`.claude-plugin/marketplace.json`)
+
+Inside Claude Code:
+
+```text
+/plugin marketplace add SophiaSama/meeting-notes-generator
+/plugin install meeting-notes-helper@meeting-notes-helper
+```
+
+Or from the terminal using the Claude CLI:
+
+```bash
+claude plugin marketplace add SophiaSama/meeting-notes-generator
+claude plugin install meeting-notes-helper@meeting-notes-helper
+```
+
+#### Local Testing
+
+Load the repository directly as a local Claude Code plugin:
+
+```bash
+claude --plugin-dir .
+```
+
+### Configuration (`userConfig`)
+
+The plugin defines 5 optional `userConfig` fields in `.claude-plugin/plugin.json`. Sensitive keys are stored in the OS keychain (`sensitive: true`) rather than workspace files:
+
+| `userConfig` Key | Label | Sensitive | Purpose & Fallback |
+| --- | --- | --- | --- |
+| `llm_base_url` | **Provider Base URL** | No | OpenAI-compatible **Provider** endpoint URL (`CLAUDE_PLUGIN_OPTION_LLM_BASE_URL`, falls back to `LLM_BASE_URL` / `OPENAI_BASE_URL`). |
+| `llm_api_key` | **Provider API Key** | Yes | API key for your **Provider** (`CLAUDE_PLUGIN_OPTION_LLM_API_KEY`, falls back to `LLM_API_KEY` / `OPENAI_API_KEY`). |
+| `llm_model` | **Provider Model** | No | Model ID used to generate **Meeting Notes** (`CLAUDE_PLUGIN_OPTION_LLM_MODEL`, falls back to `LLM_MODEL`). |
+| `gemini_api_key` | **Gemini Transcription API Key** | Yes | Gemini API key for producing a **Transcript** from a **Recording** (`CLAUDE_PLUGIN_OPTION_GEMINI_API_KEY`, falls back to `LLM_TRANSCRIBE_API_KEY` / `GEMINI_API_KEY` / `GOOGLE_API_KEY`). |
+| `obsidian_vault_path` | **Default Obsidian Vault Path** | No | Default Obsidian vault directory used when exporting **Meeting Notes** without an explicit vault path (`CLAUDE_PLUGIN_OPTION_OBSIDIAN_VAULT_PATH`, falls back to `LLM_OBSIDIAN_VAULT_PATH`). |
+
+Settings resolve in strict precedence: explicit MCP tool argument -> plugin `userConfig` (`CLAUDE_PLUGIN_OPTION_*`) -> shell environment -> `${CLAUDE_PLUGIN_DATA}/.env`.
+
+### Data Isolation (`${CLAUDE_PLUGIN_DATA}`)
+
+The MCP server runs with `MEETING_NOTES_DATA_DIR=${CLAUDE_PLUGIN_DATA}`, keeping your active project repository completely clean:
+
+- `${CLAUDE_PLUGIN_DATA}/venv` holds the lockfile-hash-cached (`uv.lock`) Python runtime (without Gradio).
+- `${CLAUDE_PLUGIN_DATA}/.env` holds optional plugin-local environment overrides (workspace `.env` files are ignored in plugin mode).
+- `${CLAUDE_PLUGIN_DATA}/artifacts/` stores all staged **Recording** copies, **Transcript** files, **Meeting Notes** (`.minutes.md`), persisted evidence (`.evidence.json`), **Screenshots**, and rendered HTML files.
+
+### Included Inline Skills
+
+All 3 Skills run inline in your conversation (no custom subagents):
+
+| Skill | Usage | Behavior |
+| --- | --- | --- |
+| `/meeting-notes-helper:generate-notes` | `/meeting-notes-helper:generate-notes [recording-or-transcript-path] [notes-style]` | Checks `meeting-notes://config/status` (guiding missing **Provider** or transcription key setup without exposing secrets), calls `recommend_capture_settings` for a **Recording** (or passes `transcript_path` for a **Transcript**), runs `generate_meeting_notes`, and presents key takeaways and saved artifact paths. |
+| `/meeting-notes-helper:meeting-chat` | `/meeting-notes-helper:meeting-chat [question]` | Loads saved **Meeting Notes** and persisted **Transcript** + **Screenshot** OCR evidence via `get_meeting_evidence`, answers grounded follow-up questions inline in **Meeting Chat**, and reads specific **Screenshot** files directly when visual detail is needed. |
+| `/meeting-notes-helper:export-obsidian` | `/meeting-notes-helper:export-obsidian [minutes-file] [vault-path]` | Calls `prepare_obsidian_export` first (forwarding a concise digest of in-session **Meeting Chat** Q&A for FAQ distillation and defaulting to `obsidian_vault_path` if omitted), shows the target folder, collision warning, and FAQ preview, requires explicit user confirmation before overwriting, and exports via `export_to_obsidian`. |
+
+---
+
 ## Model Context Protocol (MCP) Server
 
 Meeting Notes Helper includes an MCP server enabling agents (Claude Desktop, Cursor, VS Code) to inspect videos and transcripts, run note generation, and retrieve saved meeting artifacts.
@@ -347,12 +431,16 @@ uv run python mcp_server.py --sse
 | Tool | Parameters | Description |
 | --- | --- | --- |
 | `test_llm_connection` | `base_url`, `api_key`, `model`, `reasoning_effort` | Verifies endpoint connectivity and model reachability. |
-| `generate_meeting_notes` | `video_path`, `transcript_path`, `notes_style`, `output_language`, `interval_seconds`, `max_frames`, `base_url`, `api_key`, `model`, `reasoning_effort` | Runs the full pipeline from video or transcript and generates HTML and Markdown artifacts. |
-| `list_meeting_minutes` | *(none)* | Returns a list of all saved meeting minutes artifacts with modification timestamps. |
-| `get_meeting_minutes` | `filename` | Returns the raw Markdown content of a specific minutes file. |
-| `get_latest_meeting_minutes` | *(none)* | Returns the Markdown content of the most recently generated minutes file. |
-| `list_note_styles` | *(none)* | Returns supported notes style options and descriptions. |
-| `get_video_info` | `video_path` | Extracts duration, resolution, fps, and format metadata from a local video file. |
+| `generate_meeting_notes` | `video_path`, `transcript_path`, `notes_style`, `output_language`, `interval_seconds`, `max_frames`, `base_url`, `api_key`, `model`, `reasoning_effort` | Runs the full pipeline from a Recording or Transcript and saves Markdown, HTML, and `.evidence.json` artifacts. |
+| `recommend_capture_settings` | `recording_path` | Probes Recording duration and resolution and recommends Screenshot `interval_seconds`, `max_frames`, and payload-budget guidance. |
+| `get_meeting_evidence` | `minutes_file` | Loads persisted Transcript text and Screenshot OCR metadata and paths from `<stem>.evidence.json` (defaults to the latest saved Meeting Notes). |
+| `list_meeting_minutes` | *(none)* | Returns a list of all saved Meeting Notes artifacts with modification timestamps. |
+| `get_meeting_minutes` | `minutes_file` | Returns the raw Markdown content of a specific `.minutes.md` file. |
+| `get_latest_meeting_minutes` | *(none)* | Returns the Markdown content of the most recently generated `.minutes.md` file. |
+| `list_note_styles` | *(none)* | Returns supported Notes Style options and descriptions. |
+| `get_video_info` | `video_path` | Extracts duration, resolution, fps, and structure metadata from a local Recording file. |
+| `prepare_obsidian_export` | `vault_path`, `minutes_file`, `notes_markdown`, `screenshots_dir`, `source_stem`, `chat_history`, `attachment_prefix`, `output_language`, `export_date`, `base_url`, `api_key`, `model`, `reasoning_effort` | Previews an Obsidian vault export (target folder, collision check, Screenshot count, and distilled FAQ draft) without writing files. |
+| `export_to_obsidian` | `vault_path`, `minutes_file`, `notes_markdown`, `screenshots_dir`, `source_stem`, `chat_history`, `faq_markdown`, `attachment_prefix`, `overwrite`, `output_language`, `export_date`, `base_url`, `api_key`, `model`, `reasoning_effort` | Exports Meeting Notes, Screenshot attachments, and optional FAQ to an Obsidian vault (falling back to the configured default vault path). |
 
 ### Available Resources
 

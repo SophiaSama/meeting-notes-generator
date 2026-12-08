@@ -6,7 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import gradio as gr
 import pytest
@@ -1832,4 +1832,79 @@ class TestMultimodalChatInputUI:
 
         reset_out = app._on_reset()
         assert reset_out[10] == {"text": "", "files": []}
+
+
+class TestGradioErrorAdapterAndShims:
+    """Verify MeetingNotesError -> gr.Error translation, duplicate dict adaptation, and entrypoints."""
+
+    def test_to_gradio_error_preserves_message_and_title(self):
+        from meeting_notes.pipeline import MeetingNotesError
+
+        domain_err = MeetingNotesError(
+            "No audio detected in the uploaded video.",
+            title="No audio detected",
+        )
+        gradio_err = MeetingNotesApp._to_gradio_error(domain_err)
+        assert isinstance(gradio_err, gr.Error)
+        assert gradio_err.message == "No audio detected in the uploaded video."
+        assert gradio_err.title == "No audio detected"
+
+    def test_generate_click_translates_meeting_notes_error_at_ui_seam(self):
+        from meeting_notes.pipeline import MeetingNotesError
+
+        app = MeetingNotesApp()
+        mock_pipeline = MagicMock()
+        mock_pipeline.run_pipeline_safe.side_effect = MeetingNotesError(
+            "Please upload a video file or a transcript file first.",
+            title="Validation error",
+        )
+        app.pipeline_service = mock_pipeline
+
+        with patch.object(
+            app,
+            "_to_gradio_error",
+            wraps=app._to_gradio_error,
+        ) as spy_translate:
+            outputs = app._on_generate_click(
+                None,
+                "https://api.openai.com/v1",
+                "key",
+                "gpt-4o",
+                30,
+                8,
+                "Executive Summary",
+                "English",
+            )
+
+        spy_translate.assert_called_once()
+        banner_update = outputs[9]
+        assert banner_update["visible"] is True
+        assert "Missing Recording or Transcript." in banner_update["value"]
+
+    def test_video_input_change_adapts_plain_duplicate_dict_and_warns(self):
+        app = MeetingNotesApp()
+        mock_pipeline = MagicMock()
+        mock_pipeline.check_upload_for_duplicate.return_value = {
+            "visible": True,
+            "value": "<div>Duplicate</div>",
+            "message": "Duplicate video detected: already uploaded.",
+        }
+        app.pipeline_service = mock_pipeline
+
+        with patch("meeting_notes.ui.gr.Warning") as mock_warning:
+            interval_u, max_u, hint_u, dup_u = app._on_video_input_change("dup.mp4", None)
+
+        mock_warning.assert_called_once_with("Duplicate video detected: already uploaded.")
+        assert interval_u.get("visible") is True
+        assert max_u.get("visible") is True
+        assert hint_u.get("visible") is False
+        assert dup_u.get("visible") is True
+        assert dup_u.get("value") == "<div>Duplicate</div>"
+
+    def test_main_shim_reexports_ui_main(self):
+        import main
+        from meeting_notes import ui as ui_module
+
+        assert main.main is ui_module.main
+        assert main.MeetingNotesApp is ui_module.MeetingNotesApp
 
